@@ -313,16 +313,17 @@ mutable struct GradedSketchBasis{TZ<:AbstractTensorMap, I<:Sector}
     R::Any
     used::Dict{I, Int}
     qrs::Union{Nothing, Dict{I, IncrementalQR}}
+    loo_strategy::Symbol
 end
 
-function GradedSketchBasis(V, sectors_used; threshold::Real = 1e-13, sketch_strategy::Symbol = :incremental)
+function GradedSketchBasis(V, sectors_used; threshold::Real = 1e-13, sketch_strategy::Symbol = :incremental, loo_strategy::Symbol = :prefix)
     F = fuse(V)
     I = sectortype(F)
     E = typeof(F)()                                              # empty graded space
     Z = zeros(ComplexF64, V ← E)
     rows = Dict{I, Int}(c => dim(F, c) for c in sectors_used)
     qrs = sketch_strategy === :incremental ? Dict{I, IncrementalQR}(c => IncrementalQR(rows[c]) for c in sectors_used) : nothing
-    return GradedSketchBasis(rows, Float64(threshold), Z, Z, zeros(ComplexF64, E ← E), Dict{I, Int}(c => 0 for c in sectors_used), qrs)
+    return GradedSketchBasis(rows, Float64(threshold), Z, Z, zeros(ComplexF64, E ← E), Dict{I, Int}(c => 0 for c in sectors_used), qrs, loo_strategy)
 end
 
 # Graded tensor from the blocks M[c] (rows of the codomain cod in sector c × columns) with domain ⊕_c (c => ncols(M[c]))
@@ -420,7 +421,11 @@ function estimate_error(basis::GradedSketchBasis)
         nrms[c] = LinearAlgebra.norm(Rc) / sqrt(K)
         sat[c] && (errs[c] = 0.0; continue)
         q = isnothing(basis.qrs) ? nothing : basis.qrs[c]
-        ρ = (!isnothing(q) && ranks[c] == K && q.invertible) ? loo_from_inverse(q) : loo_residuals_matrix(Rc, ranks[c])
+        ρ = if ranks[c] == K
+            (!isnothing(q) && q.invertible) ? loo_from_inverse(q) : loo_residuals_matrix(Rc, ranks[c])
+        else
+            deficient_loo_residuals(isnothing(q) ? block(basis.Z, c) : q.Z, Rc, ranks[c], basis.loo_strategy)
+        end
         errs[c] = LinearAlgebra.norm(ρ) / sqrt(K)
     end
     return errs, nrms, sat, ranks
@@ -475,10 +480,10 @@ end
 # Returns (G_i, S_{i-1}, final widths per charge, target met)
 function compress_cut!(P::PhysicalSource, store::GradedPrefixStore, S::AbstractTensorMap, i::Int; rtol::Real, cap::Int,
                        rank_threshold::Real = 1e-13, previous_width = nothing, sketch_strategy::Symbol = :incremental,
-                       to::TimerOutput = TimerOutput())
+                       loo_strategy::Symbol = :prefix, to::TimerOutput = TimerOutput())
     @timeit to "contract_suffix" J = apply_suffix_graded(P, i, S)
     active = collect(intersect(store.allowed[i], _charges(domain(J))))
-    basis = GradedSketchBasis(domain(J), active; threshold = rank_threshold, sketch_strategy = sketch_strategy)
+    basis = GradedSketchBasis(domain(J), active; threshold = rank_threshold, sketch_strategy = sketch_strategy, loo_strategy = loo_strategy)
     target = Dict(c => min(basis.rows[c], cap,
                           (isnothing(previous_width) || !haskey(previous_width, c)) ? 2 : max(2, (4 * previous_width[c]) ÷ 5))
                   for c in active)

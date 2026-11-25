@@ -158,7 +158,7 @@ all_words(ψ) = [collect(w) for w in Iterators.product(eachindex.(ψ.ps)...)]
         @test filter_errors(ψf, DisorderKit.time_evolution_MPO(Hf, 0.1, ψf.sectors; N = 2), :direct, -0.5)[1] < 1e-10
     end
 
-    @testset "SRC sketch strategies: incremental and recomputed QR" begin
+    @testset "SRC: sketch strategies, leave-one-out estimators, prefix storage" begin
         rng = Xoshiro(1)
         # IncrementalQR against the factorization it replaces: full rank, rank deficient, saturated (more columns than rows)
         for (rows, Z) in [(30, randn(rng, ComplexF64, 30, 12)), (30, randn(rng, ComplexF64, 30, 4) * randn(rng, ComplexF64, 4, 10)),
@@ -195,6 +195,32 @@ all_words(ψ) = [collect(w) for w in Iterators.product(eachindex.(ψ.ps)...)]
             words = DisorderKit.assessment_words(ψs[1].ps, 32; rng = Xoshiro(2))
             @test all(w -> fidelity(ψs..., w) > 1 - 1e-10, words)
         end
+
+        # Leave-one-out residuals: all strategies are exact at full rank and zero for columns in the span of the others;
+        # for a deficient sketch with needed columns :prefix and :leverage approximate the exact :direct residuals
+        full = randn(rng, ComplexF64, 30, 8)
+        mixed = hcat(randn(rng, ComplexF64, 30, 3) * randn(rng, ComplexF64, 3, 6), randn(rng, ComplexF64, 30, 2))
+        q = DisorderKit.IncrementalQR(30)
+        DisorderKit.append_columns!(q, full)
+        ρ = DisorderKit.direct_loo_residuals(full)
+        @test DisorderKit.prefix_loo_residuals(full) ≈ ρ
+        @test DisorderKit.loo_from_inverse(q) ≈ ρ
+        ρ = DisorderKit.direct_loo_residuals(mixed)
+        @test all(<(1e-12), ρ[1:6]) && all(>(1), ρ[7:8])
+        for ρs in (DisorderKit.prefix_loo_residuals(mixed), DisorderKit.loo_residuals_matrix(qr(mixed).R, 5))
+            @test all(<(1e-12), ρs[1:6])
+            @test ρs[7:8] ≈ ρ[7:8] rtol = 0.1
+        end
+
+        # Sparse prefix storage (checkpoints every 3 sites, the other prefixes replayed) gives the same states as dense
+        ψ0 = DisorderKit.plus_state(Hs, fill(0.25, 4), 8)
+        ψs = map((:dense, :sparse)) do storage
+            alg = DisorderKit.Groundstate_FiniteNormalizedITE(; maxD = 8, maxiter = 3, convtol = 0.0, normalization = :partition,
+                                                             src_prefix_storage = storage, src_checkpoint_interval = 3)
+            first(DisorderKit.groundstate(ψ0, Hs, 0.05, alg))
+        end
+        words = DisorderKit.assessment_words(ψs[1].ps, 32; rng = Xoshiro(2))
+        @test all(w -> fidelity(ψs..., w) > 1 - 1e-10, words)
     end
 
     @testset "normalized ITE" begin

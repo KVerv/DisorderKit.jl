@@ -217,16 +217,43 @@ end
 ==========================================================================================#
 
 # Prefix sketches shared by all cuts: C[j] holds C_{j-1}: ℂ^width ← V_j (C_0 = 1), logs[j] the log scale of every row.
-# The prefixes are built with apply_prefix only
+# The prefixes are built with apply_prefix only.
+# storage = :dense keeps C[j] for every site. storage = :sparse keeps only the checkpoints j = 1, 1 + interval, … and the
+# tape of Gaussian test vectors (tape[j]: the Ω that maps C_{j-1} to C_j, n_j × width); any other prefix is replayed
+# exactly from the checkpoint below it (prefix), and the replayed segment is cached, since the cuts run right to left
+# through it. The random numbers are drawn exactly as for :dense, so both give the same rows (up to rounding)
 mutable struct PrefixStore{TP<:Source, R<:AbstractRNG}
     P::TP
     rng::R
     C::Vector{Any}
     logs::Vector{Vector{Float64}}
     width::Int
+    storage::Symbol
+    interval::Int
+    tape::Vector{Matrix{ComplexF64}}
+    cache::Dict{Int, Any}
 end
 
-PrefixStore(P::Source, rng::AbstractRNG) = PrefixStore(P, rng, Any[nothing for _ in 1:length(P)], [Float64[] for _ in 1:length(P)], 0)
+function PrefixStore(P::Source, rng::AbstractRNG; storage::Symbol = :dense, interval::Int = 16)
+    storage in (:dense, :sparse) || throw(ArgumentError("prefix storage should be :dense or :sparse"))
+    interval >= 1 || throw(ArgumentError("checkpoint interval should be positive"))
+    L = length(P)
+    return PrefixStore(P, rng, Any[nothing for _ in 1:L], [Float64[] for _ in 1:L], 0, storage, interval,
+                       [zeros(ComplexF64, physical_dim(P, j), 0) for j in 1:L], Dict{Int, Any}())
+end
+
+# Whether the prefix of site i is kept permanently
+is_checkpoint(store::PrefixStore, i::Int) = store.storage === :dense || (i - 1) % store.interval == 0
+
+# One prefix step C_{i-1} → C_i: apply_prefix with the test vectors Ω of site i-1, every row rescaled to max |entry| 1.
+# Returns (C_i, log scales of its rows)
+function prefix_step(P::Source, i::Int, C::AbstractTensorMap, Ω::AbstractMatrix)
+    C = apply_prefix(P, i - 1, C, Ω)
+    s = row_scales(C)
+    all(isfinite, s) || throw(DomainError(s, "nonfinite prefix sketch at site $i"))
+    s[s .== 0] .= 1.0
+    return DiagonalTensorMap(1 ./ s, codomain(C)[1]) * C, log.(s)
+end
 
 # Append ncols fresh Gaussian rows to the prefixes of the sites 1..top (the first call builds all sites 1..L):
 # C_i = apply_prefix(P, i, C_{i-1}, randn(physical_dim(P, i), ncols)), rescaled per row
@@ -238,17 +265,39 @@ function extend_prefixes!(store::PrefixStore, ncols::Int, top::Int)
         if i > 1
             n = physical_dim(P, i - 1)                            # n_{i-1}
             Ω = (randn(rng, n, ncols) + im * randn(rng, n, ncols)) / sqrt(2)   # complex Gaussian test vectors
-            C = apply_prefix(P, i - 1, C, Ω)                      # C_{i-1} from C_{i-2}
-            s = row_scales(C)
-            all(isfinite, s) || throw(DomainError(s, "nonfinite prefix sketch at site $i"))
-            s[s .== 0] .= 1.0
-            C = DiagonalTensorMap(1 ./ s, codomain(C)[1]) * C     # every row rescaled to max |entry| 1
-            logs = logs .+ log.(s)
+            store.storage === :sparse && (store.tape[i-1] = hcat(store.tape[i-1], Ω))
+            C, ls = prefix_step(P, i, C, Ω)                       # C_{i-1} from C_{i-2}
+            logs = logs .+ ls
         end
-        store.C[i] = store.width == 0 ? C : catcodomain(store.C[i], C)   # new rows below the old ones
+        if is_checkpoint(store, i)
+            store.C[i] = store.width == 0 ? C : catcodomain(store.C[i], C)   # new rows below the old ones
+        elseif haskey(store.cache, i)
+            store.cache[i] = catcodomain(store.cache[i], C)
+        end
         append!(store.logs[i], logs)
     end
     store.width += ncols
+    return store
+end
+
+# Prefix of site i (all width rows): stored, cached, or replayed from the checkpoint below i (which then replaces the cache)
+function prefix(store::PrefixStore, i::Int)
+    is_checkpoint(store, i) && return store.C[i]
+    haskey(store.cache, i) && return store.cache[i]
+    c = i - (i - 1) % store.interval                              # checkpoint below i
+    empty!(store.cache)
+    C = store.C[c]
+    for j in c+1:i
+        C, _ = prefix_step(store.P, j, C, store.tape[j-1])
+        store.cache[j] = C
+    end
+    return C
+end
+
+# The prefixes of site i are no longer needed (the cuts run right to left)
+function release_prefix!(store::PrefixStore, i::Int)
+    store.C[i] = nothing
+    delete!(store.cache, i)
     return store
 end
 
@@ -269,7 +318,8 @@ end
 
 # Sketch columns of cut i for the prefix rows cols: Z = (C_{i-1}[cols, :] J)': ℂ^{D_i} ⊗ X_i ← ℂ^|cols|
 function sketch_columns(store::PrefixStore, J::AbstractTensorMap, i::Int, cols)
-    Ci = select_rows(cols, store.width, spacetype(store.C[i])) * store.C[i]   # C_{i-1}[cols, :]: ℂ^|cols| ← V_i
+    Cp = prefix(store, i)
+    Ci = select_rows(cols, store.width, spacetype(Cp)) * Cp   # C_{i-1}[cols, :]: ℂ^|cols| ← V_i
     return copy((Ci * J)')
 end
 
@@ -289,6 +339,7 @@ end
 mutable struct SketchBasis{TZ<:AbstractTensorMap, TQ<:AbstractTensorMap, TR<:AbstractTensorMap}
     rows::Int
     threshold::Float64
+    loo_strategy::Symbol
     Z::TZ
     Q::TQ
     R::TR
@@ -297,9 +348,9 @@ mutable struct SketchBasis{TZ<:AbstractTensorMap, TQ<:AbstractTensorMap, TR<:Abs
 end
 
 # Empty basis on the space V = ℂ^{D_i} ⊗ X_i
-function SketchBasis(V; threshold::Real = 1e-13)
+function SketchBasis(V; threshold::Real = 1e-13, loo_strategy::Symbol = :prefix)
     E = trivial_space(spacetype(V), 0)
-    return SketchBasis(bond_dim(V), Float64(threshold), zeros(ComplexF64, V ← E), zeros(ComplexF64, V ← E),
+    return SketchBasis(bond_dim(V), Float64(threshold), loo_strategy, zeros(ComplexF64, V ← E), zeros(ComplexF64, V ← E),
                        zeros(ComplexF64, E ← E), -Inf, 0)
 end
 
@@ -341,8 +392,10 @@ end
 #   V, T        Householder vectors (rows × m, unit at position j) and the triangular WY factor (m × m)
 #   R           m × K, Z = Q R
 #   Rinv        K × K, R⁻¹ while invertible
+#   Z           rows × K, the columns themselves (for the leave-one-out residuals of a deficient sketch)
 mutable struct IncrementalQR
     rows::Int
+    Z::Matrix{ComplexF64}
     V::Matrix{ComplexF64}
     T::Matrix{ComplexF64}
     R::Matrix{ComplexF64}
@@ -350,7 +403,7 @@ mutable struct IncrementalQR
     invertible::Bool
 end
 
-IncrementalQR(rows::Int) = IncrementalQR(rows, zeros(ComplexF64, rows, 0), zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 0),
+IncrementalQR(rows::Int) = IncrementalQR(rows, zeros(ComplexF64, rows, 0), zeros(ComplexF64, rows, 0), zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 0),
                                          zeros(ComplexF64, 0, 0), true)
 
 qr_width(q::IncrementalQR) = size(q.R, 2)       # K
@@ -364,6 +417,7 @@ end
 
 # All columns of Z rescaled by the real factor s (a new common column scale): R → s R, R⁻¹ → R⁻¹/s
 function rescale!(q::IncrementalQR, s::Real)
+    q.Z .*= s
     q.R .*= s
     q.Rinv ./= s
     return q
@@ -371,6 +425,7 @@ end
 
 # Append the columns of Z (rows × n), one Householder reflector per column while m < rows
 function append_columns!(q::IncrementalQR, Z::AbstractMatrix)
+    q.Z = hcat(q.Z, Z)
     for z in eachcol(Z)
         y = apply_QH!(q, Vector{ComplexF64}(z))
         m, K = qr_size(q), qr_width(q)
@@ -427,13 +482,14 @@ mutable struct IncrementalSketchBasis{TV}
     space::TV                   # ℂ^{D_i} ⊗ X_i
     rows::Int
     threshold::Float64
+    loo_strategy::Symbol
     qr::IncrementalQR
     shift::Float64
     rank::Int
 end
 
-IncrementalSketchBasis(V; threshold::Real = 1e-13) =
-    IncrementalSketchBasis(V, bond_dim(V), Float64(threshold), IncrementalQR(bond_dim(V)), -Inf, 0)
+IncrementalSketchBasis(V; threshold::Real = 1e-13, loo_strategy::Symbol = :prefix) =
+    IncrementalSketchBasis(V, bond_dim(V), Float64(threshold), loo_strategy, IncrementalQR(bond_dim(V)), -Inf, 0)
 
 sketch_width(basis::IncrementalSketchBasis) = qr_width(basis.qr)
 basis_size(basis::IncrementalSketchBasis) = qr_size(basis.qr)
@@ -464,6 +520,53 @@ end
  Step 5: error estimate and stopping
 ==========================================================================================#
 
+# Leave-one-out residuals of a rank-deficient sketch (loo_strategy), residual j = ‖z_j - P_j z_j‖ with P_j the projector
+# onto the span of the other columns:
+#   :direct    a fresh QR of Z without column j, for every j
+#   :prefix    reuses the Householder reflectors of the earlier columns (disorder_itebd's prefix LOO): at holdout j the
+#              first j-1 reflectors depend only on columns < j, and a fresh QR of the transformed columns > j completes
+#              the projector, so column j never enters it. Falls back to :direct if the factorization is not finite
+#   :leverage  the leverage criterion on the SVD of R (loo_residuals below)
+function direct_loo_residuals(Z::AbstractMatrix)
+    K = size(Z, 2)
+    return map(1:K) do j
+        other = Matrix(qr(Z[:, [1:j-1; j+1:K]]).Q)
+        v = Z[:, j]
+        LinearAlgebra.norm(v - other * (other' * v))
+    end
+end
+
+function prefix_loo_residuals(Z::AbstractMatrix)
+    rows, K = size(Z)
+    H, τ = LinearAlgebra.LAPACK.geqrf!(Matrix{ComplexF64}(Z[:, 1:K-1]))   # reflectors of the first K-1 columns
+    X = Matrix{ComplexF64}(Z)                                    # columns ≥ j after the first j-1 reflectors
+    residuals = zeros(K)
+    for j in 1:K
+        v = X[j:rows, j]
+        B = X[j:rows, j+1:K]
+        other = size(B, 2) == 0 ? zeros(ComplexF64, length(v), 0) : Matrix(qr(B).Q)
+        residuals[j] = LinearAlgebra.norm(v - other * (other' * v))
+        (all(isfinite, other) && isfinite(residuals[j])) || throw(DomainError(residuals[j], "nonfinite prefix LOO factorization"))
+        if j < K && j <= length(τ)                               # apply reflector j (H_j' = I - conj(τ_j) u u') to the later columns
+            u = [one(ComplexF64); H[j+1:rows, j]]
+            blk = view(X, j:rows, j+1:K)
+            blk .-= conj(τ[j]) .* u .* (u' * blk)
+        end
+    end
+    return residuals
+end
+
+function deficient_loo_residuals(Z::AbstractMatrix, R::AbstractMatrix, rank::Int, strategy::Symbol)
+    strategy === :leverage && return loo_residuals_matrix(R, rank)
+    strategy === :direct && return direct_loo_residuals(Z)
+    try
+        return prefix_loo_residuals(Z)
+    catch err
+        (err isa DomainError || err isa LinearAlgebra.LAPACKException) || rethrow()
+        return direct_loo_residuals(Z)
+    end
+end
+
 # Leave-one-out residuals of all columns of R (rank r): residual of column j against the span of the other columns,
 # i.e. the fresh-column test ‖v - QQ'v‖ of column j against the basis of the others. Q is an isometry, so these are the
 # residuals of the sketch columns. With R = U Σ V' truncated to rank r (V: K × r) the leverage h_j = ‖V[j, :]‖² is the
@@ -484,8 +587,9 @@ function estimate_error(basis::SketchBasis)
     K = sketch_width(basis)
     nrm = LinearAlgebra.norm(basis.R) / sqrt(K)
     K >= basis.rows && return basis.rank, 0.0, nrm, true
-    err = LinearAlgebra.norm(loo_residuals(basis.R, basis.rank)) / sqrt(K)
-    return basis.rank, err, nrm, false
+    ρ = basis.rank == K ? loo_residuals(basis.R, basis.rank) :
+        deficient_loo_residuals(dense_block(basis.Z), dense_block(basis.R), basis.rank, basis.loo_strategy)
+    return basis.rank, LinearAlgebra.norm(ρ) / sqrt(K), nrm, false
 end
 
 # Incremental basis: at full rank the residuals come from R⁻¹, otherwise from the SVD of R
@@ -493,7 +597,8 @@ function estimate_error(basis::IncrementalSketchBasis)
     K, q = sketch_width(basis), basis.qr
     nrm = LinearAlgebra.norm(q.R) / sqrt(K)
     K >= basis.rows && return basis.rank, 0.0, nrm, true
-    ρ = (basis.rank == K && q.invertible) ? loo_from_inverse(q) : loo_residuals_matrix(q.R, basis.rank)
+    ρ = basis.rank == K ? (q.invertible ? loo_from_inverse(q) : loo_residuals_matrix(q.R, basis.rank)) :
+        deficient_loo_residuals(q.Z, q.R, basis.rank, basis.loo_strategy)
     return basis.rank, LinearAlgebra.norm(ρ) / sqrt(K), nrm, false
 end
 
@@ -556,10 +661,10 @@ next_suffix(J::AbstractTensorMap, Q::AbstractTensorMap) = J * Q
 # The sketch starts at 2 columns, or at 4/5 of the final width κ of this cut in the previous time step (warm start)
 function compress_cut!(P::Source, store::PrefixStore, S::AbstractTensorMap, i::Int; rtol::Real, cap::Int,
                        rank_threshold::Real = 1e-13, previous_width = nothing, sketch_strategy::Symbol = :incremental,
-                       to::TimerOutput = TimerOutput())
+                       loo_strategy::Symbol = :prefix, to::TimerOutput = TimerOutput())
     @timeit to "contract_suffix" J = apply_suffix(P, i, S)
-    basis = sketch_strategy === :incremental ? IncrementalSketchBasis(domain(J); threshold = rank_threshold) :
-                                               SketchBasis(domain(J); threshold = rank_threshold)
+    basis = sketch_strategy === :incremental ? IncrementalSketchBasis(domain(J); threshold = rank_threshold, loo_strategy = loo_strategy) :
+                                               SketchBasis(domain(J); threshold = rank_threshold, loo_strategy = loo_strategy)
     k0 = isnothing(previous_width) ? 2 : min(basis.rows, max(2, (4 * previous_width) ÷ 5))
     k = min(k0, cap)
     while true
@@ -587,23 +692,28 @@ end
 # Right-to-left sweep over the cuts i = L..2, first core G_1 = J_1, optional rounding (Step 7).
 # previous_widths[i-1] is the final sketch width of cut i in the previous call (warm start), or nothing.
 # sketch_strategy: :incremental (Householder QR updated column by column, IncrementalQR) or :recompute (refactorized).
+# loo_strategy: leave-one-out residuals of a rank-deficient sketch, :prefix, :direct or :leverage (deficient_loo_residuals).
+# prefix_storage: :dense or :sparse (checkpoints every checkpoint_interval sites, PrefixStore); graded prefixes are dense.
 # Returns (cores, info) with info (pre_round_ranks, sketch_widths, target_met, cap_unmet, rounding_error, rounding_met)
 function run_src(P::Source, rng::AbstractRNG; rtol::Real, sketch_cap::Int, rank_threshold::Real = 1e-13,
                  round_rank = nothing, round_tol::Real = 0.0, previous_widths = nothing, sketch_strategy::Symbol = :incremental,
+                 loo_strategy::Symbol = :prefix, prefix_storage::Symbol = :dense, checkpoint_interval::Int = 16,
                  to::TimerOutput = TimerOutput())
     sketch_strategy in (:incremental, :recompute) || throw(ArgumentError("sketch_strategy should be :incremental or :recompute"))
+    loo_strategy in (:prefix, :direct, :leverage) || throw(ArgumentError("loo_strategy should be :prefix, :direct or :leverage"))
     L = length(P)
     cap = max(sketch_cap, 2)
     graded = P isa PhysicalSource && is_graded(P)          # charge-resolved sketch (FiniteSRCGraded.jl)
-    store = graded ? GradedPrefixStore(P, rng) : PrefixStore(P, rng)
+    store = graded ? GradedPrefixStore(P, rng) : PrefixStore(P, rng; storage = prefix_storage, interval = checkpoint_interval)
     cores = Vector{AbstractTensorMap}(undef, L)
     widths, met = graded ? Vector{Any}(undef, L-1) : zeros(Int, L-1), trues(L-1)
     S = ones(ComplexF64, right_space(P, L) ← oneunit(spacetype(P.A[L][1])))   # R_L is one-dimensional
     for i in L:-1:2
         previous_width = isnothing(previous_widths) ? nothing : previous_widths[i-1]
         cores[i], S, widths[i-1], met[i-1] = compress_cut!(P, store, S, i; rtol = rtol, cap = cap, rank_threshold = rank_threshold,
-                                                           previous_width = previous_width, sketch_strategy = sketch_strategy, to = to)
-        store.C[i] = nothing                                      # later cuts never use the prefixes of site i
+                                                           previous_width = previous_width, sketch_strategy = sketch_strategy,
+                                                           loo_strategy = loo_strategy, to = to)
+        graded ? (store.C[i] = nothing) : release_prefix!(store, i)   # later cuts never use the prefixes of site i
     end
     J1 = isomorphism(ComplexF64, oneunit(spacetype(P.A[1][1])), left_space(P, 1)) * apply_suffix(P, 1, S)   # 1 ← X_1 ⊗ ℂ^{D_1}, V_1 is one-dimensional
     cores[1] = core_from_basis(copy(J1'))
@@ -644,15 +754,16 @@ end
 
 # √P(w) Z(w) of W ψ for the MPO layers Ws[i][u], without forming W ψ
 function src_partition(ψ::FiniteDisorderMPS, Ws::Vector{<:Vector{<:AbstractMPOTensor}}; max_rank::Int, rtol::Real = 1e-10,
-                       rank_threshold::Real = 1e-13, sketch_strategy::Symbol = :incremental, rng::AbstractRNG = Random.default_rng(),
-                       to::TimerOutput = TimerOutput())
+                       rank_threshold::Real = 1e-13, sketch_strategy::Symbol = :incremental, loo_strategy::Symbol = :prefix, prefix_storage::Symbol = :dense, checkpoint_interval::Int = 16,
+                       rng::AbstractRNG = Random.default_rng(), to::TimerOutput = TimerOutput())
     any(p -> any(<=(0), p), ψ.ps) && throw(ArgumentError("SRC requires strictly positive disorder probabilities"))
     @timeit to "product_setup" begin
         A, la = rescale_layers(ψ.opp)
         W, lw = rescale_layers(Ws)
         P = PartitionSource(A, W, [sqrt.(p) for p in ψ.ps])
     end
-    cores, info = run_src(P, rng; rtol = rtol, sketch_cap = max_rank, rank_threshold = rank_threshold, sketch_strategy = sketch_strategy, to = to)
+    cores, info = run_src(P, rng; rtol = rtol, sketch_cap = max_rank, rank_threshold = rank_threshold, sketch_strategy = sketch_strategy,
+                          loo_strategy = loo_strategy, prefix_storage = prefix_storage, checkpoint_interval = checkpoint_interval, to = to)
     return ScalarPartition(cores, 2 * (la + lw), ψ.ps), info   # ket and bra both carry the scales
 end
 
@@ -668,7 +779,8 @@ src_partition(ψ::FiniteDisorderMPS; kwargs...) = src_partition(ψ, identity_lay
 # previous_widths = info.sketch_widths of the previous call starts every cut near its previous width (warm start)
 function src_compress(ψ::FiniteDisorderMPS, Us::FiniteDisorderMPO, F::FiniteDisorderFilter; maxD::Int, rtol::Real = 1e-11,
                       sketch_cap::Int = 128, rank_threshold::Real = 1e-13, round_tol::Real = 1e-10, previous_widths = nothing,
-                      sketch_strategy::Symbol = :incremental, rng::AbstractRNG = Random.default_rng(), to::TimerOutput = TimerOutput())
+                      sketch_strategy::Symbol = :incremental, loo_strategy::Symbol = :prefix, prefix_storage::Symbol = :dense, checkpoint_interval::Int = 16,
+                      rng::AbstractRNG = Random.default_rng(), to::TimerOutput = TimerOutput())
     any(p -> any(<=(0), p), ψ.ps) && throw(ArgumentError("SRC requires strictly positive disorder probabilities"))
     L = length(ψ)
     (length(Us.opp) == L == length(F.opp)) || throw(ArgumentError("ψ, Us and F should have the same length"))
@@ -679,7 +791,8 @@ function src_compress(ψ::FiniteDisorderMPS, Us::FiniteDisorderMPO, F::FiniteDis
         P = PhysicalSource(A, W, f, [sqrt.(p) for p in ψ.ps])
     end
     cores, info = run_src(P, rng; rtol = rtol, sketch_cap = sketch_cap, rank_threshold = rank_threshold, round_rank = maxD,
-                          round_tol = round_tol, previous_widths = previous_widths, sketch_strategy = sketch_strategy, to = to)
+                          round_tol = round_tol, previous_widths = previous_widths, sketch_strategy = sketch_strategy,
+                          loo_strategy = loo_strategy, prefix_storage = prefix_storage, checkpoint_interval = checkpoint_interval, to = to)
 
     # Sector u of the core c: ℂ^{D_{i-1}} ⊗ (ℂ^{q_i})' ⊗ ℂ^d ← ℂ^{D_i} is the MPS tensor ℂ^{D_{i-1}} ⊗ ℂ^d ← ℂ^{D_i}; the absolute scale is
     # spread evenly over the sites and the weight √p_u is divided out
