@@ -130,21 +130,32 @@ all_words(ψ) = [collect(w) for w in Iterators.product(eachindex.(ψ.ps)...)]
         @test s ≈ sum(mref) && s_err == 0
     end
 
-    @testset "normalization filter powers" begin
+    @testset "normalization filter: direct and partition, powers" begin
         # L = 4: every cut has at most 16 partial words on either side, so a cross of width 16 enumerates all words and the
-        # filter |Z(w)|^power is exact up to the partition compression
-        Hs = DisorderKit.random_transverse_field_ising([1.0, 0.5], [1.0, 0.5])
-        ψi = DisorderKit.FiniteDisorderMPS(Hs, fill(0.25, 4), 4, 2, 3)
-        rng = Xoshiro(7)   # perturb the isometries, so that Z(w) varies over the words
-        ψ = DisorderKit.FiniteDisorderMPS([[A + 0.5 * randn(rng, ComplexF64, space(A)) for A in ψi[i]] for i in 1:4], ψi.ps, ψi.sectors)
-        words = [collect(Tuple(I)) for I in CartesianIndices(Tuple(length.(ψ.ps)))][:]
-        logZ = [DisorderKit.conditional_log_norm(ψ, w) for w in words]
-        for power in (-0.5, -1.0)
-            F, finfo = DisorderKit.normalization_filter(ψ; max_rank = 16, width = 16, tail_tol = 1e-14, power = power,
-                                                        rng = Xoshiro(1))
-            @test finfo.cross.large_phase == 0
-            @test [DisorderKit.filter_log_amplitude(F, w) for w in words] ≈ power .* logZ atol = 1e-6
+        # filter |Z(w)|^power is exact (up to the partition compression for :partition)
+        perturb(ψi, rng) = DisorderKit.FiniteDisorderMPS([[A + 0.5 * randn(rng, ComplexF64, space(A)) for A in ψi[i]] for i in 1:length(ψi)],
+                                                         ψi.ps, ψi.sectors)   # perturbed isometries: Z(w) varies over the words
+        function filter_errors(ψ, Us, normalization, power)
+            words = [collect(Tuple(I)) for I in CartesianIndices(Tuple(length.(ψ.ps)))][:]
+            logZ = [DisorderKit.conditional_log_norm(isnothing(Us) ? ψ : Us * ψ, w) for w in words]
+            kw = (; normalization, max_rank = 16, width = 16, tail_tol = 1e-14, power, rng = Xoshiro(1))
+            F, finfo = isnothing(Us) ? DisorderKit.normalization_filter(ψ; kw...) : DisorderKit.normalization_filter(ψ, Us; kw...)
+            return maximum(abs, [DisorderKit.filter_log_amplitude(F, w) for w in words] .- power .* logZ), finfo
         end
+        Hs = DisorderKit.random_transverse_field_ising([1.0, 0.5], [1.0, 0.5])
+        ψ = perturb(DisorderKit.FiniteDisorderMPS(Hs, fill(0.25, 4), 4, 2, 3), Xoshiro(7))
+        Us = DisorderKit.time_evolution_MPO(Hs, 0.1, ψ.sectors; N = 2)
+        for normalization in (:direct, :partition), power in (-0.5, -1.0), U in (nothing, Us)
+            err, finfo = filter_errors(ψ, U, normalization, power)
+            @test err < 1e-10
+            @test finfo.cross.large_phase == 0
+            @test maximum(finfo.filter_ranks) > 1
+        end
+        # general sectors, direct queries: Fibonacci golden chain with two coupling sectors
+        Hf = DisorderKit.golden_chain([1.0, 0.5])
+        ψr = MPSKit.FiniteMPS(randn, ComplexF64, 4, space(Hf.Ds[1], 1), Vect[FibonacciAnyon](:I => 2, :τ => 2))
+        ψf = perturb(DisorderKit.FiniteDisorderMPS(ψr, Hf, [0.5, 0.5]), Xoshiro(5))
+        @test filter_errors(ψf, DisorderKit.time_evolution_MPO(Hf, 0.1, ψf.sectors; N = 2), :direct, -0.5)[1] < 1e-10
     end
 
     @testset "normalized ITE" begin

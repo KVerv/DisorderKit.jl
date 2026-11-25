@@ -35,6 +35,7 @@ bond_dimensions(ψ::FiniteDisorderMPS) = [bond_dim(space(ψ[i,1], 3)) for i in 1
 struct Groundstate_FiniteNormalizedITE <: AbstractAlgorithm
     maxD::Vector{Pair{Int, Int}}    # stage schedule (number of steps => cap D_max), the last cap is kept afterwards
     order::Int
+    normalization::Symbol           # :direct (Z(w) queried per word) or :partition (compress first), see normalization_filter
     partition_rtol::Float64
     cross_width::Int
     cross_cycles::Int
@@ -56,7 +57,7 @@ struct Groundstate_FiniteNormalizedITE <: AbstractAlgorithm
 
     # maxD: a single cap, or a stage schedule such as [100 => 8, 200 => 16, 200 => 32]
     function Groundstate_FiniteNormalizedITE(; maxD::Union{Int, Vector{Pair{Int, Int}}} = 16, order::Int = 4,
-                                             partition_rtol::Float64 = 1e-10, cross_width::Int = 32, cross_cycles::Int = 2,
+                                             normalization::Symbol = :direct, partition_rtol::Float64 = 1e-10, cross_width::Int = 32, cross_cycles::Int = 2,
                                              filter_tail_tol::Float64 = 1e-8, src_rtol::Float64 = 1e-11, src_sketch_cap::Int = 128,
                                              src_oversampling::Int = 10,
                                              src_rank_threshold::Float64 = 1e-13, round_tol::Float64 = 1e-10, mpo_compress_tol::Float64 = 1e-12, n_assess::Int = 128,
@@ -65,7 +66,8 @@ struct Groundstate_FiniteNormalizedITE <: AbstractAlgorithm
                                              finalizer::Finalizer = Finalizer(Float64, energy_density))
         schedule = maxD isa Int ? [1 => maxD] : maxD
         (!isempty(schedule) && all(s -> s.first >= 1 && s.second >= 1, schedule)) || throw(ArgumentError("invalid cap schedule"))
-        return new(schedule, order, partition_rtol, cross_width, cross_cycles, filter_tail_tol, src_rtol, src_sketch_cap,
+        normalization in (:direct, :partition) || throw(ArgumentError("normalization should be :direct or :partition"))
+        return new(schedule, order, normalization, partition_rtol, cross_width, cross_cycles, filter_tail_tol, src_rtol, src_sketch_cap,
                    src_oversampling, src_rank_threshold, round_tol, mpo_compress_tol, n_assess, post_warn, seed, convtol, maxiter, verbosity, timer_output, finalizer)
     end
 end
@@ -85,8 +87,8 @@ struct FiniteNormalizedITEInfo
     Es::Vector{Float64}                     # energy density
     ϵsconv::Vector{Float64}                 # |ΔE|/dτ
     caps::Vector{Int}                       # cap of the step
-    partition_ranks::Vector{Vector{Int}}    # bond dimensions of the compressed partition function
-    partition_met::Vector{Bool}             # every partition cut met partition_rtol
+    partition_ranks::Vector{Vector{Int}}    # bond dimensions of the compressed partition function (empty for :direct)
+    partition_met::Vector{Bool}             # every partition cut met partition_rtol (true for :direct)
     cross_max_phase::Vector{Float64}        # maximal |arg Z(w)| of the queried partition entries
     cross_negative_real::Vector{Int}        # number of queried partition entries with Re Z(w) < 0
     filter_ranks::Vector{Vector{Int}}       # bond dimensions of the filter
@@ -131,12 +133,19 @@ function groundstate(ψ0::FiniteDisorderMPS, Hs::DisorderMPOHam, dτ::Float64, a
         # Independent random streams for every role and step
         rng(role) = Xoshiro(hash((alg.seed, L, ix, role)))
 
-        (alg.verbosity > 0) && (@info(crayon"cyan"("Partition function")))
-        @timeit to "src_partition" Z, zinfo = src_partition(ψ, Us; max_rank = cap, rtol = alg.partition_rtol, rank_threshold = alg.src_rank_threshold, rng = rng(:partition), to = to)
-        (alg.verbosity > 1) && (@info(crayon"cyan"("Partition bond dimensions = $(bond_dimensions(Z)), target met = $(zinfo.target_met)")))
+        if alg.normalization === :partition
+            (alg.verbosity > 0) && (@info(crayon"cyan"("Partition function")))
+            @timeit to "src_partition" Z, zinfo = src_partition(ψ, Us; max_rank = cap, rtol = alg.partition_rtol, rank_threshold = alg.src_rank_threshold, rng = rng(:partition), to = to)
+            (alg.verbosity > 1) && (@info(crayon"cyan"("Partition bond dimensions = $(bond_dimensions(Z)), target met = $(zinfo.target_met)")))
+            partition_ranks, partition_met = bond_dimensions(Z), zinfo.target_met
+            ev = PartitionEvaluator(Z)
+        else
+            partition_ranks, partition_met = Int[], true
+            ev = DirectEvaluator(ψ, Us)
+        end
 
         (alg.verbosity > 0) && (@info(crayon"cyan"("Normalization filter")))
-        @timeit to "normalization_filter" F, finfo = normalization_filter(Z; width = alg.cross_width, cycles = alg.cross_cycles, max_rank = cap, tail_tol = alg.filter_tail_tol, rng = rng(:cross), to = to)
+        @timeit to "normalization_filter" F, finfo = normalization_filter(ev; width = alg.cross_width, cycles = alg.cross_cycles, max_rank = cap, tail_tol = alg.filter_tail_tol, rng = rng(:cross), to = to)
         (alg.verbosity > 1) && (@info(crayon"cyan"("Filter bond dimensions = $(finfo.filter_ranks), tail tolerance met = $(finfo.filter_met), max |arg Z| = $(finfo.cross.max_phase)")))
 
         (alg.verbosity > 0) && (@info(crayon"magenta"("Compress")))
@@ -159,8 +168,8 @@ function groundstate(ψ0::FiniteDisorderMPS, Hs::DisorderMPOHam, dτ::Float64, a
         push!(info.Es, E)
         push!(info.ϵsconv, ϵ_conv)
         push!(info.caps, cap)
-        push!(info.partition_ranks, bond_dimensions(Z))
-        push!(info.partition_met, zinfo.target_met)
+        push!(info.partition_ranks, partition_ranks)
+        push!(info.partition_met, partition_met)
         push!(info.cross_max_phase, finfo.cross.max_phase)
         push!(info.cross_negative_real, finfo.cross.negative_real)
         push!(info.filter_ranks, finfo.filter_ranks)
@@ -234,12 +243,13 @@ function filter_normalized_energy_density(ψ::FiniteDisorderMPS, Hs::DisorderMPO
     return real(E)/L, real(N)
 end
 
-# Finite028 post-processing: an additional normalization filter of ψ (partition SRC of ψ with rank cap max_rank,
-# cross, reconstruction), then the raw filter-normalized energy density. Returns (E/L, norm, filter info)
+# Finite028 post-processing: an additional normalization filter of ψ (cross of Z(w), queried directly or from a partition
+# SRC with rank cap max_rank, see normalization_filter), then the raw filter-normalized energy density. Returns (E/L, norm, filter info)
 function filter_normalized_energy_density(ψ::FiniteDisorderMPS, Hs::DisorderMPOHam; max_rank::Int = max(2, maximum(bond_dimensions(ψ); init = 1)),
-                                          partition_rtol::Real = 1e-10, width::Int = 32, cycles::Int = 2, tail_tol::Real = 1e-8,
-                                          rng::AbstractRNG = Xoshiro(20262803), to::TimerOutput = TimerOutput())
-    F, finfo = normalization_filter(ψ; max_rank = max_rank, partition_rtol = partition_rtol, width = width, cycles = cycles,
+                                          normalization::Symbol = :direct, partition_rtol::Real = 1e-10, width::Int = 32,
+                                          cycles::Int = 2, tail_tol::Real = 1e-8, rng::AbstractRNG = Xoshiro(20262803),
+                                          to::TimerOutput = TimerOutput())
+    F, finfo = normalization_filter(ψ; normalization = normalization, max_rank = max_rank, partition_rtol = partition_rtol, width = width, cycles = cycles,
                                     tail_tol = tail_tol, rng = rng, to = to)
     E, N = filter_normalized_energy_density(ψ, Hs, F)
     return E, N, finfo

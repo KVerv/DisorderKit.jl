@@ -1,8 +1,9 @@
 # Disorder normalization filter of a FiniteDisorderMPS.
 # For every disorder word w = (w₁…w_L) the state defines a conditional state ψ_w with norm Z(w) = ⟨ψ_w|ψ_w⟩.
 # The filter is a scalar disorder MPS f(w) ≈ |Z(w)|^(-1/2), such that f ⊙ ψ has Z(w) = 1 for every word.
-# It is built compress first: √P(w) Z(w) is compressed with SRC (FiniteSRC.jl, from the separate state and evolution
-# layers), and a nested QR-pivoted cross samples the cheap compressed partition. The step numbers refer to the filter
+# A nested QR-pivoted cross samples Z(w), either directly per word from the separate state and evolution layers (the
+# default), or compress first: √P(w) Z(w) is compressed with SRC (FiniteSRC.jl) and the cross samples the cheap
+# compressed partition. The step numbers refer to the filter
 # chapter of docs/FiniteNormalizedITE:
 #   The filter object       FiniteDisorderFilter, F * ψ, filter_log_amplitude
 #   Conditional norms       log Z(w) of a FiniteDisorderMPS word by word, the end-to-end normalization check
@@ -180,6 +181,30 @@ Base.length(ev::PartitionEvaluator) = length(ev.G)
 num_labels(ev::PartitionEvaluator, i::Int) = length(ev.G[i])
 filter_spacetype(ev::PartitionEvaluator) = ev.S
 
+# Direct evaluator: Z(w) = ⟨W_w ψ_w|W_w ψ_w⟩ queried exactly from the four layers A, W, W̄, Ā (the partition source of
+# FiniteSRC.jl, unweighted: g = 1), without compressing the partition first. A prefix family holds the left
+# environments of its partial words as rows C: ℂ^{|I|} ← V_{i+1}, a suffix family the right environments as columns
+# R: V_{i+1} ← ℂ^{|J|}, with V_i = a ⊗ h ⊗ h' ⊗ a' the composite bond of the layers; a join is the product C R.
+# λ = 2 Σ log(layer scales) (ket and bra), S the space type of ψ
+struct DirectEvaluator{P} <: CrossEvaluator
+    source::P
+    λ::Float64
+    S::Type{<:ElementarySpace}
+end
+
+function DirectEvaluator(ψ::FiniteDisorderMPS, Ws::Vector{<:Vector{<:AbstractMPOTensor}})
+    A, la = rescale_layers(ψ.opp)
+    W, lw = rescale_layers(Ws)
+    P = PartitionSource(A, W, [ones(length(p)) for p in ψ.ps])
+    return DirectEvaluator(P, 2 * (la + lw), spacetype(ψ[1, 1]))
+end
+DirectEvaluator(ψ::FiniteDisorderMPS, Us::FiniteDisorderMPO) = DirectEvaluator(ψ, Us.opp)
+DirectEvaluator(ψ::FiniteDisorderMPS) = DirectEvaluator(ψ, identity_layers(ψ))   # Z(w) of ψ itself
+
+Base.length(ev::DirectEvaluator) = length(ev.source)
+num_labels(ev::DirectEvaluator, i::Int) = length(ev.source.g[i])
+filter_spacetype(ev::DirectEvaluator) = ev.S
+
 #==========================================================================================
  Step 1: families of partial words and the cross targets
 ==========================================================================================#
@@ -202,25 +227,44 @@ empty_family(S::Type{<:ElementarySpace} = ComplexSpace) =
 # only when queried)
 _safe_scales(s) = [(x > 0 && isfinite(x)) ? x : 1.0 for x in s]
 
-# All one-site extensions (prefix, p) of the prefixes on site i, sectors outermost: rows of C G_i[p], stacked
-function extend_prefix_family(fam::WordFamily, Gi::Vector, halflogp::Vector{Float64})
-    M = reduce(catcodomain, [fam.M * g for g in Gi])
+# Stack the one-site extensions Ms[p] (rows of the prefixes extended by label p) of a prefix family, sectors outermost,
+# every row rescaled to max |entry| 1
+function stack_prefixes(fam::WordFamily, Ms::Vector, halflogp::Vector{Float64})
+    M = reduce(catcodomain, Ms)
     s = _safe_scales(row_scales(M))
     M = DiagonalTensorMap(1 ./ s, codomain(M)[1]) * M
-    return WordFamily(M, repeat(fam.logs, length(Gi)) .+ log.(s), reduce(vcat, [fam.halflogp .+ h for h in halflogp]))
+    return WordFamily(M, repeat(fam.logs, length(Ms)) .+ log.(s), reduce(vcat, [fam.halflogp .+ h for h in halflogp]))
 end
 
-# All one-site extensions (p, suffix) of the suffixes on site i, sectors outermost: columns of G_i[p] R, side by side
-function extend_suffix_family(fam::WordFamily, Gi::Vector, halflogp::Vector{Float64})
-    M = reduce(catdomain, [g * fam.M for g in Gi])
+# Stack the one-site extensions Ms[p] (columns of the suffixes extended by label p) of a suffix family side by side,
+# sectors outermost, every column rescaled to max |entry| 1
+function stack_suffixes(fam::WordFamily, Ms::Vector, halflogp::Vector{Float64})
+    M = reduce(catdomain, Ms)
     s = _safe_scales(vec(maximum(abs, dense_block(M); dims = 1)))   # largest |entry| of every column
     M = M * DiagonalTensorMap(1 ./ s, domain(M)[1])
-    return WordFamily(M, repeat(fam.logs, length(Gi)) .+ log.(s), reduce(vcat, [fam.halflogp .+ h for h in halflogp]))
+    return WordFamily(M, repeat(fam.logs, length(Ms)) .+ log.(s), reduce(vcat, [fam.halflogp .+ h for h in halflogp]))
 end
+
+# All one-site extensions (prefix, p) of the prefixes on site i, sectors outermost: rows of C G_i[p], stacked
+extend_prefix_family(fam::WordFamily, Gi::Vector, halflogp::Vector{Float64}) = stack_prefixes(fam, [fam.M * g for g in Gi], halflogp)
+
+# All one-site extensions (p, suffix) of the suffixes on site i, sectors outermost: columns of G_i[p] R, side by side
+extend_suffix_family(fam::WordFamily, Gi::Vector, halflogp::Vector{Float64}) = stack_suffixes(fam, [g * fam.M for g in Gi], halflogp)
 
 boundary_family(ev::PartitionEvaluator, ::Symbol) = empty_family(ev.S)
 extend_prefix(ev::PartitionEvaluator, fam::WordFamily, i::Int) = extend_prefix_family(fam, ev.G[i], ev.h[i])
 extend_suffix(ev::PartitionEvaluator, fam::WordFamily, i::Int) = extend_suffix_family(fam, ev.G[i], ev.h[i])
+
+# The empty word on the left (ℂ^1 ← V_1) and right (V_{L+1} ← ℂ^1) boundary; both bonds are one-dimensional
+boundary_family(ev::DirectEvaluator, side::Symbol) = WordFamily(side === :left ?
+        ones(ComplexF64, trivial_space(ev.S, 1) ← left_space(ev.source, 1)) :
+        ones(ComplexF64, right_space(ev.source, length(ev)) ← trivial_space(ev.S, 1)), [0.0], [0.0])
+
+# Extensions by every label p of site i: the environments grown by the four layers of sector p (sectors in parallel)
+extend_prefix(ev::DirectEvaluator, fam::WordFamily, i::Int) =
+    stack_prefixes(fam, sector_map(p -> prefix_sector(ev.source, i, p, fam.M), 1:num_labels(ev, i)), zeros(num_labels(ev, i)))
+extend_suffix(ev::DirectEvaluator, fam::WordFamily, i::Int) =
+    stack_suffixes(fam, sector_map(p -> suffix_sector(ev.source, i, p, fam.M), 1:num_labels(ev, i)), zeros(num_labels(ev, i)))
 
 # Keep the words idx of a prefix (rows) or suffix (columns) family
 select_prefixes(fam::WordFamily, idx) = WordFamily(select_rows(idx, family_size(fam), spacetype(fam.M)) * fam.M, fam.logs[idx], fam.halflogp[idx])
@@ -248,8 +292,8 @@ function magnitude_logs(overlap::AbstractMatrix, offsets::AbstractMatrix, diag::
 end
 
 # log|Z(w)| for every pair (prefix a, suffix b), w = C[a] ⊕ R[b], from one matrix product.
-# The prior √P(w) is removed once per label through halflogp
-function log_abs_partition(ev::PartitionEvaluator, C::WordFamily, R::WordFamily, diag::CrossDiagnostics)
+# The prior √P(w) is removed once per label through halflogp (zero for the direct evaluator)
+function log_abs_partition(ev::Union{PartitionEvaluator, DirectEvaluator}, C::WordFamily, R::WordFamily, diag::CrossDiagnostics)
     overlap = Matrix(dense_block(C.M * R.M))
     offsets = ev.λ .+ (C.logs .- C.halflogp) .+ transpose(R.logs .- R.halflogp)
     return magnitude_logs(overlap, offsets, diag)
@@ -373,16 +417,28 @@ end
 # Filter from a compressed partition function
 normalization_filter(Z::ScalarPartition; kwargs...) = normalization_filter(PartitionEvaluator(Z); kwargs...)
 
-# Normalization filter of the evolved state Us ψ (or of ψ itself), compress first: SRC of √P Z with rank cap max_rank
-# and relative tolerance partition_rtol, then the cross of the compressed partition
-function normalization_filter(ψ::FiniteDisorderMPS, Us::Union{Nothing, FiniteDisorderMPO} = nothing; max_rank::Int = 32,
-                              partition_rtol::Real = 1e-10, rank_threshold::Real = 1e-13, width::Int = 32, cycles::Int = 2,
-                              tail_tol::Real = 1e-8, power::Real = -0.5, rng::AbstractRNG = Random.default_rng(),
+# Normalization filter of the evolved state Us ψ (or of ψ itself). normalization selects how Z(w) is queried:
+#   :direct     exactly per word, from the layers ψ, Us, Ūs, ψ̄ (DirectEvaluator), the default
+#   :partition  compress first: SRC of √P Z with rank cap max_rank and relative tolerance partition_rtol, then the
+#               cross of the compressed partition
+# partition_ranks is empty and partition_met true for :direct
+function normalization_filter(ψ::FiniteDisorderMPS, Us::Union{Nothing, FiniteDisorderMPO} = nothing; normalization::Symbol = :direct,
+                              max_rank::Int = 32, partition_rtol::Real = 1e-10, rank_threshold::Real = 1e-13, width::Int = 32,
+                              cycles::Int = 2, tail_tol::Real = 1e-8, power::Real = -0.5, rng::AbstractRNG = Random.default_rng(),
                               to::TimerOutput = TimerOutput())
-    @timeit to "src_partition" Z, zinfo = isnothing(Us) ?
-        src_partition(ψ; max_rank = max_rank, rtol = partition_rtol, rank_threshold = rank_threshold, rng = rng, to = to) :
-        src_partition(ψ, Us; max_rank = max_rank, rtol = partition_rtol, rank_threshold = rank_threshold, rng = rng, to = to)
-    F, finfo = normalization_filter(Z; width = width, cycles = cycles, max_rank = max_rank, tail_tol = tail_tol, power = power,
-                                    rng = rng, to = to)
-    return F, (finfo..., partition_ranks = bond_dimensions(Z), partition_met = zinfo.target_met)
+    if normalization === :direct
+        any(p -> any(<=(0), p), ψ.ps) && throw(ArgumentError("the normalization filter requires strictly positive disorder probabilities"))
+        ev = isnothing(Us) ? DirectEvaluator(ψ) : DirectEvaluator(ψ, Us)
+        F, finfo = normalization_filter(ev; width = width, cycles = cycles, max_rank = max_rank, tail_tol = tail_tol, power = power,
+                                        rng = rng, to = to)
+        return F, (finfo..., partition_ranks = Int[], partition_met = true)
+    elseif normalization === :partition
+        @timeit to "src_partition" Z, zinfo = isnothing(Us) ?
+            src_partition(ψ; max_rank = max_rank, rtol = partition_rtol, rank_threshold = rank_threshold, rng = rng, to = to) :
+            src_partition(ψ, Us; max_rank = max_rank, rtol = partition_rtol, rank_threshold = rank_threshold, rng = rng, to = to)
+        F, finfo = normalization_filter(Z; width = width, cycles = cycles, max_rank = max_rank, tail_tol = tail_tol, power = power,
+                                        rng = rng, to = to)
+        return F, (finfo..., partition_ranks = bond_dimensions(Z), partition_met = zinfo.target_met)
+    end
+    throw(ArgumentError("normalization should be :direct or :partition, got $(normalization)"))
 end

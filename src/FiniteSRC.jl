@@ -121,15 +121,24 @@ function apply_suffix(P::PartitionSource, i::Int, S::AbstractTensorMap)
     J = zeros(T, left_space(P, i) ← domain(S) ⊗ physical_space(P, i))            # every sector u is written below
     Jb = dense_block(J)                                                           # trivial sector: everything for ℂ
     Jd = reshape(Jb, size(Jb, 1), :, q)                                           # J[v, r, u]
-    Xs = sector_map(eachindex(P.g[i])) do u           # the sectors in parallel (several Julia threads)
-        A, W, g = P.A[i][u], P.W[i][u], P.g[i][u]
-        # explicit order, 5-25% faster than opt=true at D_i = 4..16
-        @plansor allocator=site_allocator X[-1 -2 -3 -4; -5] := g * ((((S[1 3 5 7; -5] * A[-1 2; 1]) * W[-2 4; 2 3]) * conj(W[-3 4; 6 5])) * conj(A[-4 6; 7]))
-    end
+    Xs = sector_map(u -> suffix_sector(P, i, u, S), eachindex(P.g[i]))   # the sectors in parallel (several Julia threads)
     for (u, X) in enumerate(Xs)
         Jd[:, :, u] .= dense_block(X)
     end
     return J
+end
+
+# Suffix S: R_i ← ℂ^D contracted with the four layers of sector u of site i, weighted by g_u: V_i ← ℂ^D.
+# Explicit order, 5-25% faster than opt=true at D_i = 4..16
+function suffix_sector(P::PartitionSource, i::Int, u::Int, S::AbstractTensorMap)
+    A, W, g = P.A[i][u], P.W[i][u], P.g[i][u]
+    @plansor allocator=site_allocator X[-1 -2 -3 -4; -5] := g * ((((S[1 3 5 7; -5] * A[-1 2; 1]) * W[-2 4; 2 3]) * conj(W[-3 4; 6 5])) * conj(A[-4 6; 7]))
+end
+
+# Prefix C: ℂ^K ← V_i contracted with the four layers of sector u of site i (unweighted): ℂ^K ← R_i
+function prefix_sector(P::PartitionSource, i::Int, u::Int, C::AbstractTensorMap)
+    A, W = P.A[i][u], P.W[i][u]
+    @plansor opt=true allocator=site_allocator X[-1; -2 -3 -4 -5] := C[-1; 1 3 5 7] * A[1 2; -2] * W[3 4; 2 -3] * conj(W[5 4; 6 -4]) * conj(A[7 6; -5])
 end
 
 # Physical source: per sector u contract S with A_u, W_u, f_u, keep the spin leg s open,
@@ -168,9 +177,8 @@ function apply_prefix(P::PartitionSource, i::Int, C::AbstractTensorMap, Ω::Abst
     T = promote_type(scalartype(C), eltype(Ω), scalartype(P.A[i][1]), scalartype(P.W[i][1]))
     out = zeros(T, K ← right_space(P, i))
     Xs = sector_map(eachindex(P.g[i])) do u           # the sectors in parallel, summed in order below
-        A, W = P.A[i][u], P.W[i][u]
         Cw = DiagonalTensorMap(P.g[i][u] .* Ω[u, :], K) * C   # row k of C scaled by g_u Ω[u, k]
-        @plansor opt=true allocator=site_allocator X[-1; -2 -3 -4 -5] := Cw[-1; 1 3 5 7] * A[1 2; -2] * W[3 4; 2 -3] * conj(W[5 4; 6 -4]) * conj(A[7 6; -5])
+        prefix_sector(P, i, u, Cw)
     end
     for X in Xs
         LinearAlgebra.axpy!(true, X, out)
