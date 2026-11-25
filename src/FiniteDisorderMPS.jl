@@ -149,38 +149,12 @@ function norm(ρ::FiniteDisorderMPS)
     return N
 end
 
-# Compute the total energy of a FiniteDisorderMPS with respect to a DisorderMPOHam
+# Total energy Σ_w P(w) ⟨ψ_w|H_w|ψ_w⟩ / Σ_w P(w) ⟨ψ_w|ψ_w⟩ of a FiniteDisorderMPS with respect to a DisorderMPOHam,
+# from its finite Hamiltonian MPO (FiniteHamiltonianMPO.jl), so every term of the Jordan form (also A ≠ 0) is included
 function energy(ρ::FiniteDisorderMPS, Hs::DisorderMPOHam)
-    L = length(ρ)
-    ls, rs = environments(ρ)
-    N = tr(rs[1])
-
-    E = 0
-    for i in 1:L
-        l = ls[i]
-        r = rs[i+1]
-        for (p, W) in enumerate(ρ[i])
-            @plansor ED = l[4; 1] * W[1 2; 5] * Hs.Ds[ρ.sectors[i][p]][3; 2] * conj(W[4 3; 6]) * r[5; 6]
-            E += ρ.ps[i][p] * ED
-        end
-    end
-    for i in 1:L-1
-        l = ls[i]
-        r = rs[i+2]
-        for (p, W) in enumerate(ρ[i])
-            s = ρ.sectors[i][p]     # the coupling of bond (i, i+1) is set by the sector of site i
-            for (q, V) in enumerate(ρ[i+1])
-                @plansor ELR = l[11; 1] * W[1 2; 4] * Hs.Ls[s][3; 2 5] * conj(W[11 3; 6]) * V[4 7; 9] * Hs.Rs[s][5 8; 7] * conj(V[6 8; 10]) * r[9; 10]
-                E += ρ.ps[i][p] * ρ.ps[i+1][q] * ELR
-            end
-        end
-        #FIXME : currently only nearest-neighbor interactions
-    end
-    E = E/N
-
-    imag(E) < 1e-4 || @warn("Energy has imaginary part: E = $E")
-
-    return real.(E)
+    E = mpo_expectation(ρ, finite_hamiltonian_mpo(Hs, ρ.sectors))
+    abs(imag(E)) < 1e-4 || @warn("Energy has imaginary part: E = $E")
+    return real(E)
 end
 
 function energy_density(ρ::FiniteDisorderMPS, Hs::DisorderMPOHam)

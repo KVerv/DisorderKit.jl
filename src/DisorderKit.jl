@@ -17,6 +17,7 @@ include("utils.jl")                    # AbstractAlgorithm, Finalizer, robust SV
 include("DisorderMPOHam.jl")           # disorder Hamiltonians (generic two-site, RTFIM, Heisenberg, Bose-Hubbard, golden chain) and their time evolution MPO
 include("FiniteDisorderMPS.jl")        # the state, environments, energy and exact disorder averages
 include("FiniteDisorderMPO.jl")        # finite time evolution MPO
+include("FiniteHamiltonianMPO.jl")     # finite Hamiltonian-type MPOs (H, shifted H, I + c H), MPO energies per word
 include("ConditionalObservables.jl")   # per-realization observables and their (enumerated or sampled) disorder average
 include("FiniteDisorderFilter.jl")     # normalization filter
 include("FiniteSRC.jl")                # streaming randomized compression

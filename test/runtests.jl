@@ -130,6 +130,59 @@ all_words(ψ) = [collect(w) for w in Iterators.product(eachindex.(ψ.ps)...)]
         @test s ≈ sum(mref) && s_err == 0
     end
 
+    @testset "Hamiltonian MPO and per-word energies" begin
+        # Transverse-field Ising chain with exponentially decaying couplings: A = λ passes a bond term through a site,
+        # H_w = -Σ h X_i - Σ_{i<j} J_{w_i} λ^{j-i-1} Z_i Z_j (coupling from the sector of the left site).
+        # (Lh, not L: nested testsets share the scope of the outer one)
+        Lh, λ = 5, 0.6
+        Js, hs = [1.0, 0.4], [1.0, 0.7]
+        base = DisorderKit.random_transverse_field_ising(Js, hs)
+        A = TensorMap(reshape(ComplexF64[λ 0; 0 λ], 1, 2, 2, 1), ℂ^1 ⊗ ℂ^2 ← ℂ^2 ⊗ ℂ^1)
+        Hs = DisorderKit.DisorderMPOHam(fill(A, 4), base.Rs, base.Ls, base.Ds)
+        sectors = vec(collect(Iterators.product(hs, Js)))                      # (h, J), h fastest
+        ψi = DisorderKit.FiniteDisorderMPS(Hs, fill(0.25, 4), Lh, 2, 4)
+        ψ = DisorderKit.FiniteDisorderMPS([[B + 0.3 * randn(Xoshiro(i), ComplexF64, space(B)) for B in ψi[i]] for i in 1:Lh], ψi.ps, ψi.sectors)
+        X, Z = ComplexF64[0 1; 1 0], ComplexF64[1 0; 0 -1]
+        J = DisorderKit.FiniteJordanMPO(Hs, ψ.sectors)
+        words = [collect(Tuple(I)) for I in CartesianIndices(Tuple(length.(ψ.ps)))][:]
+        Eavg, Zavg = 0.0, 0.0
+        for w in words
+            hw = [sectors[ψ.sectors[i][w[i]]] for i in 1:Lh]
+            Hw = -sum(hw[i][1] * site_op(X, i, 2, Lh) for i in 1:Lh) -
+                 sum(hw[i][2] * λ^(j-i-1) * site_op(Z, i, 2, Lh) * site_op(Z, j, 2, Lh) for i in 1:Lh for j in i+1:Lh)
+            v = dense_state(ψ, w)
+            nv = real(v' * v)
+            E, E2 = real(v' * Hw * v) / nv, real(v' * Hw^2 * v) / nv
+            m = DisorderKit.conditional_energy_moments(ψ, w, J)
+            @test m.E ≈ E atol = 1e-10
+            @test m.E2 ≈ E2 atol = 1e-9
+            @test m.logZ ≈ log(nv) atol = 1e-10
+            @test DisorderKit.conditional_centered_variance(ψ, w, J)[1] ≈ E2 - E^2 atol = 1e-9
+            Pw = prod(ψ.ps[i][w[i]] for i in 1:Lh)
+            Eavg += Pw * real(v' * Hw * v)
+            Zavg += Pw * nv
+        end
+        @test DisorderKit.energy(ψ, Hs) ≈ Eavg / Zavg atol = 1e-10
+        # K = η I + c (H - Σ ε): linear in its parts
+        H = DisorderKit.finite_hamiltonian_mpo(Hs, ψ.sectors)
+        K = DisorderKit.finite_hamiltonian_mpo(Hs, ψ.sectors; coefficient = 0.3, identity_share = 1.7,
+                                               onsite_shift = [fill(0.1 * i, length(p)) for (i, p) in enumerate(ψ.ps)])
+        @test real(DisorderKit.mpo_expectation(ψ, K)) ≈ 1.7 + 0.3 * (real(DisorderKit.mpo_expectation(ψ, H)) - 0.1 * sum(1:Lh)) atol = 1e-10
+
+        # Near an eigenstate the centered variance stays accurate where ⟨H²⟩ - ⟨H⟩² cancels: one-sector golden chain
+        Hf = DisorderKit.golden_chain([1.0])
+        P = space(Hf.Ds[1], 1)
+        P_I = zeros(ComplexF64, P ⊗ P ← P ⊗ P)
+        block(P_I, FibonacciAnyon(:I)) .= 1
+        Hm = MPSKit.FiniteMPOHamiltonian(fill(P, 8), ((i, i + 1) => -P_I for i in 1:7)...)
+        ψr = MPSKit.FiniteMPS(randn, ComplexF64, 8, P, Vect[FibonacciAnyon](:I => 4, :τ => 4))
+        ψd, = MPSKit.find_groundstate(ψr, Hm, MPSKit.DMRG(; verbosity = 0, tol = 1e-12))
+        ψf = DisorderKit.FiniteDisorderMPS(ψd, Hf, [1.0])
+        var, E = DisorderKit.conditional_centered_variance(ψf, ones(Int, 8), DisorderKit.FiniteJordanMPO(Hf, ψf.sectors))
+        @test E ≈ real(MPSKit.expectation_value(ψd, Hm)) atol = 1e-10
+        @test 0 <= var < 1e-10
+    end
+
     @testset "normalization filter: direct and partition, powers" begin
         # L = 4: every cut has at most 16 partial words on either side, so a cross of width 16 enumerates all words and the
         # filter |Z(w)|^power is exact (up to the partition compression for :partition)
