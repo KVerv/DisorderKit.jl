@@ -277,7 +277,8 @@ end
  Step 4: orthonormal basis of the sketch
 ==========================================================================================#
 
-# State of one cut: all sketch columns Z: ℂ^{D_i} ⊗ X_i ← ℂ^K, stored relative to the common log scale `shift`
+# State of one cut (sketch_strategy = :recompute; IncrementalSketchBasis below is the :incremental default): all sketch
+# columns Z: ℂ^{D_i} ⊗ X_i ← ℂ^K, stored relative to the common log scale `shift`
 # (true column j = exp(shift) Z[:, j]), and their QR factorization Z = Q R, recomputed after every block of columns.
 #   rows       dim(ℂ^{D_i} ⊗ X_i), the maximal number of basis vectors
 #   threshold  relative singular value cutoff for the numerical rank of R
@@ -331,6 +332,134 @@ function append_columns!(basis::SketchBasis, Znew::AbstractTensorMap, logs::Abst
     return basis
 end
 
+# Incremental Householder QR of a growing matrix Z = [z₁ z₂ …] (rows × K), column by column, in compact WY form
+# Q_full = H₁ ⋯ H_m = I - V T V' (LAPACK larfg/larft conventions, H_j = I - τ_j v_j v_j', H_j' x = β e_j). Appending a
+# column costs O(rows m) instead of refactorizing all K columns. Q (the first m columns of Q_full) is only formed on
+# request; R⁻¹ is updated block by block while R is square and invertible, which gives the leave-one-out residuals of a
+# full-rank sketch without an SVD.
+#   rows        maximal number of basis vectors (m = min(rows, K))
+#   V, T        Householder vectors (rows × m, unit at position j) and the triangular WY factor (m × m)
+#   R           m × K, Z = Q R
+#   Rinv        K × K, R⁻¹ while invertible
+mutable struct IncrementalQR
+    rows::Int
+    V::Matrix{ComplexF64}
+    T::Matrix{ComplexF64}
+    R::Matrix{ComplexF64}
+    Rinv::Matrix{ComplexF64}
+    invertible::Bool
+end
+
+IncrementalQR(rows::Int) = IncrementalQR(rows, zeros(ComplexF64, rows, 0), zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 0),
+                                         zeros(ComplexF64, 0, 0), true)
+
+qr_width(q::IncrementalQR) = size(q.R, 2)       # K
+qr_size(q::IncrementalQR) = size(q.V, 2)        # m
+
+# Y ← Q_full' Y = Y - V T' V' Y
+function apply_QH!(q::IncrementalQR, Y::AbstractVecOrMat)
+    qr_size(q) > 0 && (Y .-= q.V * (q.T' * (q.V' * Y)))
+    return Y
+end
+
+# All columns of Z rescaled by the real factor s (a new common column scale): R → s R, R⁻¹ → R⁻¹/s
+function rescale!(q::IncrementalQR, s::Real)
+    q.R .*= s
+    q.Rinv ./= s
+    return q
+end
+
+# Append the columns of Z (rows × n), one Householder reflector per column while m < rows
+function append_columns!(q::IncrementalQR, Z::AbstractMatrix)
+    for z in eachcol(Z)
+        y = apply_QH!(q, Vector{ComplexF64}(z))
+        m, K = qr_size(q), qr_width(q)
+        if m == q.rows                                           # saturated: no new direction, R gains a column only
+            q.R = hcat(q.R, y)
+            q.invertible = false
+            continue
+        end
+        # Reflector of x = y[m+1:rows] (zlarfg): H' x = β e₁ with β real
+        α = y[m+1]
+        xn = LinearAlgebra.norm(view(y, m+2:q.rows))
+        v = zeros(ComplexF64, q.rows)
+        v[m+1] = 1
+        if xn == 0 && imag(α) == 0
+            τ, β = zero(ComplexF64), α
+        else
+            β = -copysign(hypot(abs(α), xn), real(α))
+            τ = (β - α) / β
+            v[m+2:end] .= view(y, m+2:q.rows) ./ (α - β)
+        end
+        # WY factor (zlarft, forward columnwise): T ← [T  -τ T V' v; 0  τ]
+        t = -τ .* (q.T * (q.V' * v))
+        q.T = [q.T t; zeros(ComplexF64, 1, m) τ]
+        q.V = hcat(q.V, v)
+        # R ← [R  y[1:m]; 0  β], and R⁻¹ ← [R⁻¹  -R⁻¹ y[1:m]/β; 0  1/β] while R is square and β ≠ 0
+        r = y[1:m]
+        q.R = [q.R r; zeros(ComplexF64, 1, K) β]
+        if q.invertible && K == m && β != 0
+            q.Rinv = [q.Rinv (-(q.Rinv * r) ./ β); zeros(ComplexF64, 1, K) (1 / β)]
+        else
+            q.invertible = false
+        end
+    end
+    return q
+end
+
+# Explicit Q (rows × m), the first m columns of Q_full
+function explicit_Q(q::IncrementalQR)
+    m = qr_size(q)
+    Q = Matrix{ComplexF64}(LinearAlgebra.I, q.rows, m)
+    m > 0 && (Q .-= q.V * (q.T * q.V[1:m, :]'))
+    return Q
+end
+
+# ‖Y - Q Q' Y‖ from the trailing rows of Q_full' Y (Q_full unitary)
+complement_norm(q::IncrementalQR, Y::AbstractMatrix) = LinearAlgebra.norm(view(apply_QH!(q, Matrix{ComplexF64}(Y)), qr_size(q)+1:q.rows, :))
+
+# Leave-one-out residuals of an invertible R: 1/‖row j of R⁻¹‖ (= loo_residuals at full rank)
+loo_from_inverse(q::IncrementalQR) = [1 / LinearAlgebra.norm(r) for r in eachrow(q.Rinv)]
+
+# Dense sketch basis with the incremental QR (sketch_strategy = :incremental), the same interface as SketchBasis.
+# The columns are stored only through the factorization, relative to the common log scale `shift`
+mutable struct IncrementalSketchBasis{TV}
+    space::TV                   # ℂ^{D_i} ⊗ X_i
+    rows::Int
+    threshold::Float64
+    qr::IncrementalQR
+    shift::Float64
+    rank::Int
+end
+
+IncrementalSketchBasis(V; threshold::Real = 1e-13) =
+    IncrementalSketchBasis(V, bond_dim(V), Float64(threshold), IncrementalQR(bond_dim(V)), -Inf, 0)
+
+sketch_width(basis::IncrementalSketchBasis) = qr_width(basis.qr)
+basis_size(basis::IncrementalSketchBasis) = qr_size(basis.qr)
+
+# Same scale handling and rank as append_columns!(::SketchBasis, …), with an incremental factorization
+function append_columns!(basis::IncrementalSketchBasis, Znew::AbstractTensorMap, logs::AbstractVector{Float64})
+    old = sketch_width(basis)
+    shift = max(basis.shift, maximum(logs))
+    scale = old > 0 ? exp(basis.shift - shift) : 1.0
+    factors = exp.(logs .- shift)
+    (any(iszero, factors) || scale == 0) && throw(DomainError(shift, "sketch column scale exceeds numerical range"))
+    basis.shift = shift
+    scale == 1 || rescale!(basis.qr, scale)
+    append_columns!(basis.qr, dense_block(Znew) .* transpose(factors))
+    s = isempty(basis.qr.R) ? Float64[] : svdvals(basis.qr.R)
+    basis.rank = (isempty(s) || s[1] == 0) ? 0 : count(>(basis.threshold * s[1]), s)
+    return basis
+end
+
+# Orthonormal basis as a tensor ℂ^{D_i} ⊗ X_i ← ℂ^r from the matrix columns M (trivial block)
+function basis_tensor(basis::IncrementalSketchBasis, M::AbstractMatrix)
+    Q = zeros(ComplexF64, basis.space ← trivial_space(spacetype(basis.space), size(M, 2)))
+    dense_block(Q) .= M
+    return Q
+end
+
 #==========================================================================================
  Step 5: error estimate and stopping
 ==========================================================================================#
@@ -359,20 +488,32 @@ function estimate_error(basis::SketchBasis)
     return basis.rank, err, nrm, false
 end
 
+# Incremental basis: at full rank the residuals come from R⁻¹, otherwise from the SVD of R
+function estimate_error(basis::IncrementalSketchBasis)
+    K, q = sketch_width(basis), basis.qr
+    nrm = LinearAlgebra.norm(q.R) / sqrt(K)
+    K >= basis.rows && return basis.rank, 0.0, nrm, true
+    ρ = (basis.rank == K && q.invertible) ? loo_from_inverse(q) : loo_residuals_matrix(q.R, basis.rank)
+    return basis.rank, LinearAlgebra.norm(ρ) / sqrt(K), nrm, false
+end
+
 # Double check of a rank-deficient sketch with fresh columns: ‖V - QQ'V‖ <= rtol ‖V‖. Returns a Bool.
 # The fresh columns are the prefix rows right after the current sketch; they are appended to the basis afterwards,
 # so the prefix rows and the sketch columns stay aligned
-function fresh_check(store::PrefixStore, basis::SketchBasis, J::AbstractTensorMap, i::Int; rtol::Real, nfresh::Int = 3)
+function fresh_check(store::PrefixStore, basis::Union{SketchBasis, IncrementalSketchBasis}, J::AbstractTensorMap, i::Int; rtol::Real, nfresh::Int = 3)
     K = sketch_width(basis)
     cols = K+1:K+nfresh
     store.width < last(cols) && extend_prefixes!(store, last(cols) - store.width, i)
     V, logs = sketch_columns(store, J, i, cols), store.logs[i][cols]
     Vs = V * DiagonalTensorMap(exp.(logs .- maximum(logs)), domain(V)[1])  # relative scales of the fresh columns
-    Q = basis.Q
-    passed = LinearAlgebra.norm(Vs - Q * (Q' * Vs)) <= rtol * LinearAlgebra.norm(Vs)
+    passed = projection_residual(basis, Vs) <= rtol * LinearAlgebra.norm(Vs)
     append_columns!(basis, V, logs)
     return passed
 end
+
+# ‖V - Q Q' V‖ of fresh columns V against the current basis
+projection_residual(basis::SketchBasis, V::AbstractTensorMap) = LinearAlgebra.norm(V - basis.Q * (basis.Q' * V))
+projection_residual(basis::IncrementalSketchBasis, V::AbstractTensorMap) = complement_norm(basis.qr, dense_block(V))
 
 #==========================================================================================
  Step 6: core and next suffix
@@ -395,6 +536,14 @@ function trimmed_basis(basis::SketchBasis)
     return basis.Q * U
 end
 
+function trimmed_basis(basis::IncrementalSketchBasis)
+    r = max(basis.rank, 1)
+    Q = explicit_Q(basis.qr)
+    r == basis_size(basis) && return basis_tensor(basis, Q)
+    U = svd(basis.qr.R).U
+    return basis_tensor(basis, Q * U[:, 1:r])
+end
+
 # Next suffix S_{i-1} = J Q: V_i ← ℂ^m
 next_suffix(J::AbstractTensorMap, Q::AbstractTensorMap) = J * Q
 
@@ -406,9 +555,11 @@ next_suffix(J::AbstractTensorMap, Q::AbstractTensorMap) = J * Q
 # up to cap until the error target rtol is met, and return (G_i, S_{i-1}, final sketch width, target met).
 # The sketch starts at 2 columns, or at 4/5 of the final width κ of this cut in the previous time step (warm start)
 function compress_cut!(P::Source, store::PrefixStore, S::AbstractTensorMap, i::Int; rtol::Real, cap::Int,
-                       rank_threshold::Real = 1e-13, previous_width = nothing, to::TimerOutput = TimerOutput())
+                       rank_threshold::Real = 1e-13, previous_width = nothing, sketch_strategy::Symbol = :incremental,
+                       to::TimerOutput = TimerOutput())
     @timeit to "contract_suffix" J = apply_suffix(P, i, S)
-    basis = SketchBasis(domain(J); threshold = rank_threshold)
+    basis = sketch_strategy === :incremental ? IncrementalSketchBasis(domain(J); threshold = rank_threshold) :
+                                               SketchBasis(domain(J); threshold = rank_threshold)
     k0 = isnothing(previous_width) ? 2 : min(basis.rows, max(2, (4 * previous_width) ÷ 5))
     k = min(k0, cap)
     while true
@@ -435,9 +586,12 @@ end
 
 # Right-to-left sweep over the cuts i = L..2, first core G_1 = J_1, optional rounding (Step 7).
 # previous_widths[i-1] is the final sketch width of cut i in the previous call (warm start), or nothing.
+# sketch_strategy: :incremental (Householder QR updated column by column, IncrementalQR) or :recompute (refactorized).
 # Returns (cores, info) with info (pre_round_ranks, sketch_widths, target_met, cap_unmet, rounding_error, rounding_met)
 function run_src(P::Source, rng::AbstractRNG; rtol::Real, sketch_cap::Int, rank_threshold::Real = 1e-13,
-                 round_rank = nothing, round_tol::Real = 0.0, previous_widths = nothing, to::TimerOutput = TimerOutput())
+                 round_rank = nothing, round_tol::Real = 0.0, previous_widths = nothing, sketch_strategy::Symbol = :incremental,
+                 to::TimerOutput = TimerOutput())
+    sketch_strategy in (:incremental, :recompute) || throw(ArgumentError("sketch_strategy should be :incremental or :recompute"))
     L = length(P)
     cap = max(sketch_cap, 2)
     graded = P isa PhysicalSource && is_graded(P)          # charge-resolved sketch (FiniteSRCGraded.jl)
@@ -448,7 +602,7 @@ function run_src(P::Source, rng::AbstractRNG; rtol::Real, sketch_cap::Int, rank_
     for i in L:-1:2
         previous_width = isnothing(previous_widths) ? nothing : previous_widths[i-1]
         cores[i], S, widths[i-1], met[i-1] = compress_cut!(P, store, S, i; rtol = rtol, cap = cap, rank_threshold = rank_threshold,
-                                                           previous_width = previous_width, to = to)
+                                                           previous_width = previous_width, sketch_strategy = sketch_strategy, to = to)
         store.C[i] = nothing                                      # later cuts never use the prefixes of site i
     end
     J1 = isomorphism(ComplexF64, oneunit(spacetype(P.A[1][1])), left_space(P, 1)) * apply_suffix(P, 1, S)   # 1 ← X_1 ⊗ ℂ^{D_1}, V_1 is one-dimensional
@@ -490,14 +644,15 @@ end
 
 # √P(w) Z(w) of W ψ for the MPO layers Ws[i][u], without forming W ψ
 function src_partition(ψ::FiniteDisorderMPS, Ws::Vector{<:Vector{<:AbstractMPOTensor}}; max_rank::Int, rtol::Real = 1e-10,
-                       rank_threshold::Real = 1e-13, rng::AbstractRNG = Random.default_rng(), to::TimerOutput = TimerOutput())
+                       rank_threshold::Real = 1e-13, sketch_strategy::Symbol = :incremental, rng::AbstractRNG = Random.default_rng(),
+                       to::TimerOutput = TimerOutput())
     any(p -> any(<=(0), p), ψ.ps) && throw(ArgumentError("SRC requires strictly positive disorder probabilities"))
     @timeit to "product_setup" begin
         A, la = rescale_layers(ψ.opp)
         W, lw = rescale_layers(Ws)
         P = PartitionSource(A, W, [sqrt.(p) for p in ψ.ps])
     end
-    cores, info = run_src(P, rng; rtol = rtol, sketch_cap = max_rank, rank_threshold = rank_threshold, to = to)
+    cores, info = run_src(P, rng; rtol = rtol, sketch_cap = max_rank, rank_threshold = rank_threshold, sketch_strategy = sketch_strategy, to = to)
     return ScalarPartition(cores, 2 * (la + lw), ψ.ps), info   # ket and bra both carry the scales
 end
 
@@ -513,7 +668,7 @@ src_partition(ψ::FiniteDisorderMPS; kwargs...) = src_partition(ψ, identity_lay
 # previous_widths = info.sketch_widths of the previous call starts every cut near its previous width (warm start)
 function src_compress(ψ::FiniteDisorderMPS, Us::FiniteDisorderMPO, F::FiniteDisorderFilter; maxD::Int, rtol::Real = 1e-11,
                       sketch_cap::Int = 128, rank_threshold::Real = 1e-13, round_tol::Real = 1e-10, previous_widths = nothing,
-                      rng::AbstractRNG = Random.default_rng(), to::TimerOutput = TimerOutput())
+                      sketch_strategy::Symbol = :incremental, rng::AbstractRNG = Random.default_rng(), to::TimerOutput = TimerOutput())
     any(p -> any(<=(0), p), ψ.ps) && throw(ArgumentError("SRC requires strictly positive disorder probabilities"))
     L = length(ψ)
     (length(Us.opp) == L == length(F.opp)) || throw(ArgumentError("ψ, Us and F should have the same length"))
@@ -524,7 +679,7 @@ function src_compress(ψ::FiniteDisorderMPS, Us::FiniteDisorderMPO, F::FiniteDis
         P = PhysicalSource(A, W, f, [sqrt.(p) for p in ψ.ps])
     end
     cores, info = run_src(P, rng; rtol = rtol, sketch_cap = sketch_cap, rank_threshold = rank_threshold, round_rank = maxD,
-                          round_tol = round_tol, previous_widths = previous_widths, to = to)
+                          round_tol = round_tol, previous_widths = previous_widths, sketch_strategy = sketch_strategy, to = to)
 
     # Sector u of the core c: ℂ^{D_{i-1}} ⊗ (ℂ^{q_i})' ⊗ ℂ^d ← ℂ^{D_i} is the MPS tensor ℂ^{D_{i-1}} ⊗ ℂ^d ← ℂ^{D_i}; the absolute scale is
     # spread evenly over the sites and the weight √p_u is divided out

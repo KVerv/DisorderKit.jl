@@ -44,6 +44,7 @@ struct Groundstate_FiniteNormalizedITE <: AbstractAlgorithm
     src_sketch_cap::Int             # upper bound of the state sketch width per cut
     src_oversampling::Int           # state sketch width per cut ≤ 2 D_max + src_oversampling
     src_rank_threshold::Float64
+    src_sketch_strategy::Symbol     # :incremental (updated QR of the sketch) or :recompute, see run_src
     round_tol::Float64
     mpo_compress_tol::Float64       # relative SVD cutoff of the time evolution MPO bonds (0: uncompressed)
     n_assess::Int
@@ -60,7 +61,8 @@ struct Groundstate_FiniteNormalizedITE <: AbstractAlgorithm
                                              normalization::Symbol = :direct, partition_rtol::Float64 = 1e-10, cross_width::Int = 32, cross_cycles::Int = 2,
                                              filter_tail_tol::Float64 = 1e-8, src_rtol::Float64 = 1e-11, src_sketch_cap::Int = 128,
                                              src_oversampling::Int = 10,
-                                             src_rank_threshold::Float64 = 1e-13, round_tol::Float64 = 1e-10, mpo_compress_tol::Float64 = 1e-12, n_assess::Int = 128,
+                                             src_rank_threshold::Float64 = 1e-13, src_sketch_strategy::Symbol = :incremental,
+                                             round_tol::Float64 = 1e-10, mpo_compress_tol::Float64 = 1e-12, n_assess::Int = 128,
                                              post_warn::Float64 = 1e-3, seed::Int = 20266001, convtol::Float64 = 1e-8, maxiter::Int = 100,
                                              verbosity::Int = 0, timer_output::TimerOutput = TimerOutput(),
                                              finalizer::Finalizer = Finalizer(Float64, energy_density))
@@ -68,7 +70,7 @@ struct Groundstate_FiniteNormalizedITE <: AbstractAlgorithm
         (!isempty(schedule) && all(s -> s.first >= 1 && s.second >= 1, schedule)) || throw(ArgumentError("invalid cap schedule"))
         normalization in (:direct, :partition) || throw(ArgumentError("normalization should be :direct or :partition"))
         return new(schedule, order, normalization, partition_rtol, cross_width, cross_cycles, filter_tail_tol, src_rtol, src_sketch_cap,
-                   src_oversampling, src_rank_threshold, round_tol, mpo_compress_tol, n_assess, post_warn, seed, convtol, maxiter, verbosity, timer_output, finalizer)
+                   src_oversampling, src_rank_threshold, src_sketch_strategy, round_tol, mpo_compress_tol, n_assess, post_warn, seed, convtol, maxiter, verbosity, timer_output, finalizer)
     end
 end
 
@@ -135,7 +137,7 @@ function groundstate(ψ0::FiniteDisorderMPS, Hs::DisorderMPOHam, dτ::Float64, a
 
         if alg.normalization === :partition
             (alg.verbosity > 0) && (@info(crayon"cyan"("Partition function")))
-            @timeit to "src_partition" Z, zinfo = src_partition(ψ, Us; max_rank = cap, rtol = alg.partition_rtol, rank_threshold = alg.src_rank_threshold, rng = rng(:partition), to = to)
+            @timeit to "src_partition" Z, zinfo = src_partition(ψ, Us; max_rank = cap, rtol = alg.partition_rtol, rank_threshold = alg.src_rank_threshold, sketch_strategy = alg.src_sketch_strategy, rng = rng(:partition), to = to)
             (alg.verbosity > 1) && (@info(crayon"cyan"("Partition bond dimensions = $(bond_dimensions(Z)), target met = $(zinfo.target_met)")))
             partition_ranks, partition_met = bond_dimensions(Z), zinfo.target_met
             ev = PartitionEvaluator(Z)
@@ -151,7 +153,7 @@ function groundstate(ψ0::FiniteDisorderMPS, Hs::DisorderMPOHam, dτ::Float64, a
         (alg.verbosity > 0) && (@info(crayon"magenta"("Compress")))
         # Warm start from the previous sketch widths only within a stage
         previous_widths = (cap == previous_cap) ? widths : nothing
-        @timeit to "src_compress" ψ, src = src_compress(ψ, Us, F; maxD = cap, rtol = alg.src_rtol, sketch_cap = min(alg.src_sketch_cap, 2cap + alg.src_oversampling), rank_threshold = alg.src_rank_threshold, round_tol = alg.round_tol, previous_widths = previous_widths, rng = rng(:physical), to = to)
+        @timeit to "src_compress" ψ, src = src_compress(ψ, Us, F; maxD = cap, rtol = alg.src_rtol, sketch_cap = min(alg.src_sketch_cap, 2cap + alg.src_oversampling), rank_threshold = alg.src_rank_threshold, round_tol = alg.round_tol, previous_widths = previous_widths, sketch_strategy = alg.src_sketch_strategy, rng = rng(:physical), to = to)
         widths, previous_cap = src.sketch_widths, cap
         (alg.verbosity > 1) && (@info(crayon"magenta"("Bond dimensions: before rounding = $(src.pre_round_ranks), after rounding = $(bond_dimensions(ψ)), rounding error = $(src.rounding_error)")))
 

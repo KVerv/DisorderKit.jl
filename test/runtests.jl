@@ -158,6 +158,45 @@ all_words(ψ) = [collect(w) for w in Iterators.product(eachindex.(ψ.ps)...)]
         @test filter_errors(ψf, DisorderKit.time_evolution_MPO(Hf, 0.1, ψf.sectors; N = 2), :direct, -0.5)[1] < 1e-10
     end
 
+    @testset "SRC sketch strategies: incremental and recomputed QR" begin
+        rng = Xoshiro(1)
+        # IncrementalQR against the factorization it replaces: full rank, rank deficient, saturated (more columns than rows)
+        for (rows, Z) in [(30, randn(rng, ComplexF64, 30, 12)), (30, randn(rng, ComplexF64, 30, 4) * randn(rng, ComplexF64, 4, 10)),
+                          (6, randn(rng, ComplexF64, 6, 9))]
+            q = DisorderKit.IncrementalQR(rows)
+            for cols in (1:3, 4:4, 5:size(Z, 2))
+                DisorderKit.append_columns!(q, Z[:, cols])
+            end
+            Q = DisorderKit.explicit_Q(q)
+            @test Q * q.R ≈ Z atol = 1e-12
+            @test Q' * Q ≈ I atol = 1e-12
+            @test DisorderKit.complement_norm(q, Z) < 1e-12
+            rows == 30 && size(Z, 2) == 12 && @test q.Rinv ≈ inv(q.R) atol = 1e-10
+        end
+        # Full ITE steps with both strategies give the same conditional states (dense path and graded path)
+        function overlap(ψ, φ, word)
+            E, l = id(ComplexF64, space(ψ[1, 1], 1)), 0.0
+            for (i, p) in enumerate(word)
+                A, B = ψ[i, p], φ[i, p]
+                @plansor E′[-2; -1] := A[1 3; -1] * conj(B[2 3; -2]) * E[2; 1]
+                m = norm(E′, Inf)
+                E, l = E′ / m, l + log(m)
+            end
+            return tr(E) * exp(l)
+        end
+        fidelity(ψ, φ, w) = abs(overlap(ψ, φ, w)) / sqrt(abs(overlap(ψ, ψ, w)) * abs(overlap(φ, φ, w)))
+        Hs = DisorderKit.random_transverse_field_ising([1.0, 0.4], [1.0, 0.4])
+        Hb = DisorderKit.random_bose_hubbard([0.3], [1.0], [-0.2, 0.2]; nmax = 3, symmetry = U1Irrep, filling = 1)
+        for (ψ0, H) in ((DisorderKit.plus_state(Hs, fill(0.25, 4), 6), Hs), (DisorderKit.mott_state(Hb, [0.5, 0.5], 4; filling = 1), Hb))
+            ψs = map((:incremental, :recompute)) do strategy
+                alg = DisorderKit.Groundstate_FiniteNormalizedITE(; maxD = 8, maxiter = 3, convtol = 0.0, src_sketch_strategy = strategy)
+                first(DisorderKit.groundstate(ψ0, H, 0.05, alg))
+            end
+            words = DisorderKit.assessment_words(ψs[1].ps, 32; rng = Xoshiro(2))
+            @test all(w -> fidelity(ψs..., w) > 1 - 1e-10, words)
+        end
+    end
+
     @testset "normalized ITE" begin
         # Random transverse-field Ising chain against its exact free-fermion solution
         W = 0.8

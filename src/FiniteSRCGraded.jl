@@ -301,7 +301,10 @@ end
 # The range of the sketch does not depend on the column scales, so the columns are normalized instead, and ranks,
 # error estimates and acceptance are relative within every block. The true weight of every direction is restored in
 # the suffix S = J Q and judged by the rounding (Step 7).
-# rows[c] = dimension of sector c of D_i ⊗ X_i, used[c] = number of columns of sector c
+# rows[c] = dimension of sector c of D_i ⊗ X_i, used[c] = number of columns of sector c.
+# sketch_strategy = :recompute stores the columns Z and refactorizes them (Q, R) after every block of columns;
+# :incremental keeps one IncrementalQR (FiniteSRC.jl) per block in qrs instead, R is rebuilt from the blocks (it is small)
+# and Q is only formed on request (basis_Q). Z then only fixes the space ℂ^{D_i} ⊗ X_i
 mutable struct GradedSketchBasis{TZ<:AbstractTensorMap, I<:Sector}
     rows::Dict{I, Int}
     threshold::Float64
@@ -309,16 +312,46 @@ mutable struct GradedSketchBasis{TZ<:AbstractTensorMap, I<:Sector}
     Q::TZ
     R::Any
     used::Dict{I, Int}
+    qrs::Union{Nothing, Dict{I, IncrementalQR}}
 end
 
-function GradedSketchBasis(V, sectors_used; threshold::Real = 1e-13)
+function GradedSketchBasis(V, sectors_used; threshold::Real = 1e-13, sketch_strategy::Symbol = :incremental)
     F = fuse(V)
     I = sectortype(F)
     E = typeof(F)()                                              # empty graded space
     Z = zeros(ComplexF64, V ← E)
-    return GradedSketchBasis(Dict{I, Int}(c => dim(F, c) for c in sectors_used), Float64(threshold), Z, Z,
-                             zeros(ComplexF64, E ← E), Dict{I, Int}(c => 0 for c in sectors_used))
+    rows = Dict{I, Int}(c => dim(F, c) for c in sectors_used)
+    qrs = sketch_strategy === :incremental ? Dict{I, IncrementalQR}(c => IncrementalQR(rows[c]) for c in sectors_used) : nothing
+    return GradedSketchBasis(rows, Float64(threshold), Z, Z, zeros(ComplexF64, E ← E), Dict{I, Int}(c => 0 for c in sectors_used), qrs)
 end
+
+# Graded tensor from the blocks M[c] (rows of the codomain cod in sector c × columns) with domain ⊕_c (c => ncols(M[c]))
+function graded_from_blocks(cod, M::Dict)
+    D = typeof(fuse(cod))((c => size(b, 2) for (c, b) in M if size(b, 2) > 0)...)
+    t = zeros(ComplexF64, cod ← D)
+    for (c, b) in M
+        size(b, 2) > 0 && (block(t, c) .= b)
+    end
+    return t
+end
+
+# R (blockwise ℂ^m ← ℂ^K) of the incremental factorizations
+function incremental_R(basis::GradedSketchBasis)
+    S = typeof(fuse(codomain(basis.Z)))
+    used = [c for (c, q) in basis.qrs if qr_width(q) > 0]
+    isempty(used) && return zeros(ComplexF64, S() ← S())
+    Dm = S((c => qr_size(basis.qrs[c]) for c in used)...)
+    DK = S((c => qr_width(basis.qrs[c]) for c in used)...)
+    R = zeros(ComplexF64, Dm ← DK)
+    for c in used
+        block(R, c) .= basis.qrs[c].R
+    end
+    return R
+end
+
+# Orthonormal basis Q: ℂ^{D_i} ⊗ X_i ← ⊕_c ℂ^{m_c}
+basis_Q(basis::GradedSketchBasis) = isnothing(basis.qrs) ? basis.Q :
+    graded_from_blocks(codomain(basis.Z), Dict(c => explicit_Q(q) for (c, q) in basis.qrs if qr_width(q) > 0))
 
 sketch_width(basis::GradedSketchBasis) = sum(values(basis.used); init = 0)
 
@@ -338,8 +371,16 @@ function append_columns!(basis::GradedSketchBasis, Znew::AbstractTensorMap, logs
     for (c, l) in logs
         basis.used[c] += length(l)
     end
-    basis.Z = catdomain(basis.Z, normalize_columns!(Znew))
-    basis.Q, basis.R = qr_compact(basis.Z)
+    if isnothing(basis.qrs)
+        basis.Z = catdomain(basis.Z, normalize_columns!(Znew))
+        basis.Q, basis.R = qr_compact(basis.Z)
+    else
+        normalize_columns!(Znew)
+        for c in keys(logs)
+            append_columns!(basis.qrs[c], block(Znew, c))
+        end
+        basis.R = incremental_R(basis)
+    end
     return basis
 end
 
@@ -377,7 +418,10 @@ function estimate_error(basis::GradedSketchBasis)
         end
         Rc = block(basis.R, c)
         nrms[c] = LinearAlgebra.norm(Rc) / sqrt(K)
-        errs[c] = sat[c] ? 0.0 : LinearAlgebra.norm(loo_residuals_matrix(Rc, ranks[c])) / sqrt(K)
+        sat[c] && (errs[c] = 0.0; continue)
+        q = isnothing(basis.qrs) ? nothing : basis.qrs[c]
+        ρ = (!isnothing(q) && ranks[c] == K && q.invertible) ? loo_from_inverse(q) : loo_residuals_matrix(Rc, ranks[c])
+        errs[c] = LinearAlgebra.norm(ρ) / sqrt(K)
     end
     return errs, nrms, sat, ranks
 end
@@ -394,8 +438,13 @@ function fresh_check(store::GradedPrefixStore, basis::GradedSketchBasis, J::Abst
     isempty(cols) && return eltype(deficient)[]                  # no fresh rows exist: the stored rows are all there is
     V, logs = sketch_columns(store, J, i, cols)
     Vs = normalize_columns!(copy(V))
-    D = Vs - basis.Q * (basis.Q' * Vs)
-    failed = [c for c in keys(logs) if LinearAlgebra.norm(block(D, c)) > rtol * LinearAlgebra.norm(block(Vs, c))]
+    if isnothing(basis.qrs)
+        D = Vs - basis.Q * (basis.Q' * Vs)
+        residual = c -> LinearAlgebra.norm(block(D, c))
+    else
+        residual = c -> complement_norm(basis.qrs[c], block(Vs, c))
+    end
+    failed = [c for c in keys(logs) if residual(c) > rtol * LinearAlgebra.norm(block(Vs, c))]
     append_columns!(basis, V, logs)
     return failed
 end
@@ -404,14 +453,15 @@ end
 # (at least one vector in total)
 function trimmed_basis(basis::GradedSketchBasis)
     ranks = block_ranks(basis)
-    all(ranks[c] == min(basis.used[c], basis.rows[c]) for c in keys(ranks)) && sum(values(ranks); init = 0) > 0 && return basis.Q
+    Q = basis_Q(basis)
+    all(ranks[c] == min(basis.used[c], basis.rows[c]) for c in keys(ranks)) && sum(values(ranks); init = 0) > 0 && return Q
     U, = svd_compact(basis.R)
     keep = Dict(c => 1:ranks[c] for c in keys(ranks) if ranks[c] > 0)
     if isempty(keep)                                             # nothing numerically nonzero: keep one vector
         c = first(c for c in keys(basis.used) if basis.used[c] > 0)
         keep[c] = 1:1
     end
-    return basis.Q * (U * select_rows_graded(domain(U)[1], keep)')
+    return Q * (U * select_rows_graded(domain(U)[1], keep)')
 end
 
 #==========================================================================================
@@ -424,10 +474,11 @@ end
 # cap (per block).
 # Returns (G_i, S_{i-1}, final widths per charge, target met)
 function compress_cut!(P::PhysicalSource, store::GradedPrefixStore, S::AbstractTensorMap, i::Int; rtol::Real, cap::Int,
-                       rank_threshold::Real = 1e-13, previous_width = nothing, to::TimerOutput = TimerOutput())
+                       rank_threshold::Real = 1e-13, previous_width = nothing, sketch_strategy::Symbol = :incremental,
+                       to::TimerOutput = TimerOutput())
     @timeit to "contract_suffix" J = apply_suffix_graded(P, i, S)
     active = collect(intersect(store.allowed[i], _charges(domain(J))))
-    basis = GradedSketchBasis(domain(J), active; threshold = rank_threshold)
+    basis = GradedSketchBasis(domain(J), active; threshold = rank_threshold, sketch_strategy = sketch_strategy)
     target = Dict(c => min(basis.rows[c], cap,
                           (isnothing(previous_width) || !haskey(previous_width, c)) ? 2 : max(2, (4 * previous_width[c]) ÷ 5))
                   for c in active)
@@ -445,6 +496,7 @@ function compress_cut!(P::PhysicalSource, store::GradedPrefixStore, S::AbstractT
                 if target[c] == 0                                 # no prefix reaches charge c: its block is never seen
                     filter!(!=(c), active)
                     delete!(basis.used, c); delete!(basis.rows, c); delete!(target, c)
+                    isnothing(basis.qrs) || delete!(basis.qrs, c)
                 end
             end
             if !isempty(cols)
