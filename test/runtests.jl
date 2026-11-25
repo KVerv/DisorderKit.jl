@@ -130,6 +130,23 @@ all_words(ψ) = [collect(w) for w in Iterators.product(eachindex.(ψ.ps)...)]
         @test s ≈ sum(mref) && s_err == 0
     end
 
+    @testset "normalization filter powers" begin
+        # L = 4: every cut has at most 16 partial words on either side, so a cross of width 16 enumerates all words and the
+        # filter |Z(w)|^power is exact up to the partition compression
+        Hs = DisorderKit.random_transverse_field_ising([1.0, 0.5], [1.0, 0.5])
+        ψi = DisorderKit.FiniteDisorderMPS(Hs, fill(0.25, 4), 4, 2, 3)
+        rng = Xoshiro(7)   # perturb the isometries, so that Z(w) varies over the words
+        ψ = DisorderKit.FiniteDisorderMPS([[A + 0.5 * randn(rng, ComplexF64, space(A)) for A in ψi[i]] for i in 1:4], ψi.ps, ψi.sectors)
+        words = [collect(Tuple(I)) for I in CartesianIndices(Tuple(length.(ψ.ps)))][:]
+        logZ = [DisorderKit.conditional_log_norm(ψ, w) for w in words]
+        for power in (-0.5, -1.0)
+            F, finfo = DisorderKit.normalization_filter(ψ; max_rank = 16, width = 16, tail_tol = 1e-14, power = power,
+                                                        rng = Xoshiro(1))
+            @test finfo.cross.large_phase == 0
+            @test [DisorderKit.filter_log_amplitude(F, w) for w in words] ≈ power .* logZ atol = 1e-6
+        end
+    end
+
     @testset "normalized ITE" begin
         # Random transverse-field Ising chain against its exact free-fermion solution
         W = 0.8

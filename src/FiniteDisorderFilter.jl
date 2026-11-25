@@ -6,8 +6,9 @@
 # chapter of docs/FiniteNormalizedITE:
 #   The filter object       FiniteDisorderFilter, F * ψ, filter_log_amplitude
 #   Conditional norms       log Z(w) of a FiniteDisorderMPS word by word, the end-to-end normalization check
-#   Step 0                  the input: the compressed partition, sliced into one matrix per site and sector
-#   Step 1                  families of partial words and the cross targets -½ log|Z(w)|
+#   Step 0                  the input: the compressed partition, sliced into one matrix per site and sector, and the
+#                           cross evaluator interface through which the cross queries Z(w)
+#   Step 1                  families of partial words and the cross targets power·log|Z(w)| (power = -½ for the filter)
 #   Step 2                  pivot selection by a column-pivoted QR
 #   Step 3                  the nested cross: alternating prefix and suffix sweeps, cut and site blocks
 #   Step 4                  reconstruction of the filter cores from the blocks (CUR)
@@ -149,6 +150,36 @@ function sector_matrices(Z::ScalarPartition)
     return G, λ
 end
 
+# Cross evaluators: the nested cross (Step 3) only sees partial words through an evaluator ev, with the interface
+#   length(ev)                          number of sites L
+#   num_labels(ev, i)                   number of disorder sectors q_i of site i
+#   filter_spacetype(ev)                space type S of the filter (trivial sectors of S)
+#   boundary_family(ev, :left|:right)   family of the empty word on either boundary
+#   extend_prefix(ev, fam, i)           all one-site extensions (prefix, p) of the prefixes on site i, sectors outermost
+#   extend_suffix(ev, fam, i)           all one-site extensions (p, suffix) of the suffixes on site i, sectors outermost
+#   select_prefixes(fam, idx), select_suffixes(fam, idx)
+#   log_abs_partition(ev, C, R, diag)   log|Z(w)| for every pair (prefix a, suffix b), w = C[a] ⊕ R[b], recording phases
+# The cross targets are power·log|Z(w)| (power = -½ for the normalization filter |Z|^(-1/2)).
+abstract type CrossEvaluator end
+
+# Evaluator of a compressed partition √P(w) Z(w): sector matrices G (Step 0), their common log scale λ and
+# h[i][p] = ½ log p of every label, which removes the prior from the queries
+struct PartitionEvaluator{T<:AbstractTensorMap} <: CrossEvaluator
+    G::Vector{Vector{T}}
+    λ::Float64
+    h::Vector{Vector{Float64}}
+    S::Type{<:ElementarySpace}
+end
+
+function PartitionEvaluator(Z::ScalarPartition)
+    G, λ = sector_matrices(Z)
+    return PartitionEvaluator(G, λ, [0.5 .* log.(p) for p in Z.ps], spacetype(Z.cores[1]))
+end
+
+Base.length(ev::PartitionEvaluator) = length(ev.G)
+num_labels(ev::PartitionEvaluator, i::Int) = length(ev.G[i])
+filter_spacetype(ev::PartitionEvaluator) = ev.S
+
 #==========================================================================================
  Step 1: families of partial words and the cross targets
 ==========================================================================================#
@@ -187,6 +218,10 @@ function extend_suffix_family(fam::WordFamily, Gi::Vector, halflogp::Vector{Floa
     return WordFamily(M, repeat(fam.logs, length(Gi)) .+ log.(s), reduce(vcat, [fam.halflogp .+ h for h in halflogp]))
 end
 
+boundary_family(ev::PartitionEvaluator, ::Symbol) = empty_family(ev.S)
+extend_prefix(ev::PartitionEvaluator, fam::WordFamily, i::Int) = extend_prefix_family(fam, ev.G[i], ev.h[i])
+extend_suffix(ev::PartitionEvaluator, fam::WordFamily, i::Int) = extend_suffix_family(fam, ev.G[i], ev.h[i])
+
 # Keep the words idx of a prefix (rows) or suffix (columns) family
 select_prefixes(fam::WordFamily, idx) = WordFamily(select_rows(idx, family_size(fam), spacetype(fam.M)) * fam.M, fam.logs[idx], fam.halflogp[idx])
 select_suffixes(fam::WordFamily, idx) = WordFamily(fam.M * select_rows(idx, family_size(fam), spacetype(fam.M))', fam.logs[idx], fam.halflogp[idx])
@@ -200,18 +235,24 @@ mutable struct CrossDiagnostics
 end
 CrossDiagnostics() = CrossDiagnostics(0, 0.0, 0, 0)
 
-# Cross targets -½ log|Z(w)| for every pair (prefix a, suffix b), w = C[a] ⊕ R[b], from one matrix product.
-# The prior √P(w) is removed once per label through halflogp
-function log_targets(λ::Float64, C::WordFamily, R::WordFamily, diag::CrossDiagnostics)
-    overlap = Matrix(dense_block(C.M * R.M))
-    offsets = λ .+ (C.logs .- C.halflogp) .+ transpose(R.logs .- R.halflogp)
+# Magnitude policy for a block of queried (scaled) partition values: record the phases, fail on zero or nonfinite
+# values and return log|Z| = offsets + log|overlap|
+function magnitude_logs(overlap::AbstractMatrix, offsets::AbstractMatrix, diag::CrossDiagnostics)
     phase = angle.(overlap)
     diag.examined += length(overlap)
     diag.max_phase = max(diag.max_phase, maximum(abs, phase))
     diag.negative_real += count(<(0), real.(overlap))
     diag.large_phase += count(>(π/2), abs.(phase))
     all(isfinite, overlap) && all(isfinite, offsets) && !any(iszero, overlap) || throw(DomainError(overlap, "zero or nonfinite partition query"))
-    return -0.5 .* (offsets .+ log.(abs.(overlap)))
+    return offsets .+ log.(abs.(overlap))
+end
+
+# log|Z(w)| for every pair (prefix a, suffix b), w = C[a] ⊕ R[b], from one matrix product.
+# The prior √P(w) is removed once per label through halflogp
+function log_abs_partition(ev::PartitionEvaluator, C::WordFamily, R::WordFamily, diag::CrossDiagnostics)
+    overlap = Matrix(dense_block(C.M * R.M))
+    offsets = ev.λ .+ (C.logs .- C.halflogp) .+ transpose(R.logs .- R.halflogp)
+    return magnitude_logs(overlap, offsets, diag)
 end
 
 #==========================================================================================
@@ -231,26 +272,23 @@ end
  Step 3: the nested cross
 ==========================================================================================#
 
-# Nested QR-pivoted cross of the targets -½ log|Z(w)| of a compressed partition function.
+# Nested QR-pivoted cross of the targets power·log|Z(w)|, with Z queried through the evaluator ev.
 # left[i+1] holds the prefixes on sites 1..i, right[i+1] the suffixes on sites i+1..L. Every family is built by
-# extending its neighbour, so the families are nested. Returns the cut blocks H[i][a, b] = -½ log|Z(left_i[a] ⊕ right_i[b])|
-# for i = 1..L-1, the site blocks K[i][p][a, c] = -½ log|Z(left_{i-1}[a] ⊕ p ⊕ right_i[c])| for i = 1..L and the phase
-# diagnostics
-function collect_nested_cross(Z::ScalarPartition; width::Int = 32, cycles::Int = 2, rng::AbstractRNG = Random.default_rng(),
-                              to::TimerOutput = TimerOutput())
-    G, λ = sector_matrices(Z)
-    h = [0.5 .* log.(p) for p in Z.ps]
-    L = length(Z)
+# extending its neighbour, so the families are nested. Returns the cut blocks H[i][a, b] = power·log|Z(left_i[a] ⊕ right_i[b])|
+# for i = 1..L-1, the site blocks K[i][p][a, c] = power·log|Z(left_{i-1}[a] ⊕ p ⊕ right_i[c])| for i = 1..L, the phase
+# diagnostics and the space type of the filter
+function collect_nested_cross(ev::CrossEvaluator; width::Int = 32, cycles::Int = 2, power::Real = -0.5,
+                              rng::AbstractRNG = Random.default_rng(), to::TimerOutput = TimerOutput())
+    L = length(ev)
     diag = CrossDiagnostics()
-    targets(C, R) = log_targets(λ, C, R, diag)
+    targets(C, R) = power .* log_abs_partition(ev, C, R, diag)
 
     # Random initial suffixes, from right to left
-    left = Vector{WordFamily}(undef, L)
-    right = Vector{WordFamily}(undef, L+1)
-    S = spacetype(Z.cores[1])
-    left[1], right[L+1] = empty_family(S), empty_family(S)
+    left = Vector{Any}(undef, L)
+    right = Vector{Any}(undef, L+1)
+    left[1], right[L+1] = boundary_family(ev, :left), boundary_family(ev, :right)
     @timeit to "initial_suffixes" for i in L-1:-1:1
-        candidates = extend_suffix_family(right[i+2], G[i+1], h[i+1])
+        candidates = extend_suffix(ev, right[i+2], i+1)
         n = family_size(candidates)
         right[i+1] = select_suffixes(candidates, randperm(rng, n)[1:min(width, n)])
     end
@@ -258,12 +296,12 @@ function collect_nested_cross(Z::ScalarPartition; width::Int = 32, cycles::Int =
     for _ in 1:cycles
         # Prefix sweep against the current suffixes
         @timeit to "prefix_sweep" for i in 1:L-1
-            candidates = extend_prefix_family(left[i], G[i], h[i])
+            candidates = extend_prefix(ev, left[i], i)
             left[i+1] = select_prefixes(candidates, pivot_rows(targets(candidates, right[i+1]), width))
         end
         # Suffix sweep against the new prefixes
         @timeit to "suffix_sweep" for i in L-1:-1:1
-            candidates = extend_suffix_family(right[i+2], G[i+1], h[i+1])
+            candidates = extend_suffix(ev, right[i+2], i+1)
             right[i+1] = select_suffixes(candidates, pivot_rows(transpose(targets(left[i+1], candidates)), width))
         end
     end
@@ -271,11 +309,13 @@ function collect_nested_cross(Z::ScalarPartition; width::Int = 32, cycles::Int =
     @timeit to "cut_blocks" H = [targets(left[i+1], right[i+1]) for i in 1:L-1]
     @timeit to "site_blocks" K = map(1:L) do i
         n = family_size(left[i])
-        logs = targets(extend_prefix_family(left[i], G[i], h[i]), right[i+1])
-        [logs[(p-1)*n .+ (1:n), :] for p in eachindex(G[i])]
+        logs = targets(extend_prefix(ev, left[i], i), right[i+1])
+        [logs[(p-1)*n .+ (1:n), :] for p in 1:num_labels(ev, i)]
     end
-    return H, K, diag, S
+    return H, K, diag, filter_spacetype(ev)
 end
+
+collect_nested_cross(Z::ScalarPartition; kwargs...) = collect_nested_cross(PartitionEvaluator(Z); kwargs...)
 
 #==========================================================================================
  Step 4: reconstruction of the filter cores (CUR)
@@ -321,23 +361,28 @@ end
  Step 5: entry points
 ==========================================================================================#
 
-# Normalization filter f(w) ≈ |Z(w)|^(-1/2) from a compressed partition function. Returns the filter and a NamedTuple
-# with its bond dimensions, whether every cut met tail_tol and the phase diagnostics of the cross
-function normalization_filter(Z::ScalarPartition; width::Int = 32, cycles::Int = 2, max_rank::Int = 32, tail_tol::Real = 1e-8,
-                              rng::AbstractRNG = Random.default_rng(), to::TimerOutput = TimerOutput())
-    @timeit to "collect_nested_cross" H, K, diag, S = collect_nested_cross(Z; width = width, cycles = cycles, rng = rng, to = to)
+# Filter f(w) ≈ |Z(w)|^power (power = -½: the normalization filter) from the cross of an evaluator. Returns the filter
+# and a NamedTuple with its bond dimensions, whether every cut met tail_tol and the phase diagnostics of the cross
+function normalization_filter(ev::CrossEvaluator; width::Int = 32, cycles::Int = 2, max_rank::Int = 32, tail_tol::Real = 1e-8,
+                              power::Real = -0.5, rng::AbstractRNG = Random.default_rng(), to::TimerOutput = TimerOutput())
+    @timeit to "collect_nested_cross" H, K, diag, S = collect_nested_cross(ev; width = width, cycles = cycles, power = power, rng = rng, to = to)
     @timeit to "reconstruct_filter" F, ranks, met = reconstruct_filter(H, K; max_rank = max_rank, tail_tol = tail_tol, S = S, to = to)
     return F, (filter_ranks = ranks, filter_met = met, cross = diag)
 end
+
+# Filter from a compressed partition function
+normalization_filter(Z::ScalarPartition; kwargs...) = normalization_filter(PartitionEvaluator(Z); kwargs...)
 
 # Normalization filter of the evolved state Us ψ (or of ψ itself), compress first: SRC of √P Z with rank cap max_rank
 # and relative tolerance partition_rtol, then the cross of the compressed partition
 function normalization_filter(ψ::FiniteDisorderMPS, Us::Union{Nothing, FiniteDisorderMPO} = nothing; max_rank::Int = 32,
                               partition_rtol::Real = 1e-10, rank_threshold::Real = 1e-13, width::Int = 32, cycles::Int = 2,
-                              tail_tol::Real = 1e-8, rng::AbstractRNG = Random.default_rng(), to::TimerOutput = TimerOutput())
+                              tail_tol::Real = 1e-8, power::Real = -0.5, rng::AbstractRNG = Random.default_rng(),
+                              to::TimerOutput = TimerOutput())
     @timeit to "src_partition" Z, zinfo = isnothing(Us) ?
         src_partition(ψ; max_rank = max_rank, rtol = partition_rtol, rank_threshold = rank_threshold, rng = rng, to = to) :
         src_partition(ψ, Us; max_rank = max_rank, rtol = partition_rtol, rank_threshold = rank_threshold, rng = rng, to = to)
-    F, finfo = normalization_filter(Z; width = width, cycles = cycles, max_rank = max_rank, tail_tol = tail_tol, rng = rng, to = to)
+    F, finfo = normalization_filter(Z; width = width, cycles = cycles, max_rank = max_rank, tail_tol = tail_tol, power = power,
+                                    rng = rng, to = to)
     return F, (finfo..., partition_ranks = bond_dimensions(Z), partition_met = zinfo.target_met)
 end
