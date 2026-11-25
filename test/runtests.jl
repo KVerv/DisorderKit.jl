@@ -235,6 +235,11 @@ all_words(ψ) = [collect(w) for w in Iterators.product(eachindex.(ψ.ps)...)]
         @test ff.exact
         @test DisorderKit.energy_density(ψ, Hs) ≈ ff.E atol = 1e-5
         @test info.residual_max[end] < 1e-2   # normalization kept to ~1e-3 at cap 8
+        @test length(info.warnings) == length(info.Es)
+        # cap relative sizes (cross width, filter rank cap, sketch width cap) and explicit overrides
+        @test DisorderKit.stage_sizes(alg, 16) == (16, 8, 32)
+        @test DisorderKit.stage_sizes(DisorderKit.Groundstate_FiniteNormalizedITE(; cross_width = 32, filter_max_rank = 16,
+                                                                                  src_oversampling = 10, src_sketch_cap = 40), 16) == (32, 16, 40)
         # U(1) Bose-Hubbard: the particle number stays exactly L
         @test sum(DisorderKit.expectation_value(ψu, n_u)) ≈ L atol = 1e-8
     end

@@ -37,12 +37,16 @@ struct Groundstate_FiniteNormalizedITE <: AbstractAlgorithm
     order::Int
     normalization::Symbol           # :direct (Z(w) queried per word) or :partition (compress first), see normalization_filter
     partition_rtol::Float64
-    cross_width::Int
+    cross_width_ratio::Float64      # cross width round(ratio D_max), unless cross_width is given
+    cross_width::Union{Nothing, Int}
     cross_cycles::Int
+    filter_rank_ratio::Float64      # filter rank cap round(ratio D_max), unless filter_max_rank is given
+    filter_max_rank::Union{Nothing, Int}
     filter_tail_tol::Float64
     src_rtol::Float64
-    src_sketch_cap::Int             # upper bound of the state sketch width per cut
-    src_oversampling::Int           # state sketch width per cut ≤ 2 D_max + src_oversampling
+    src_sketch_ratio::Float64       # state sketch width per cut ≤ min(src_sketch_cap, round(ratio D_max) + src_oversampling)
+    src_oversampling::Int
+    src_sketch_cap::Int
     src_rank_threshold::Float64
     src_sketch_strategy::Symbol     # :incremental (updated QR of the sketch) or :recompute, see run_src
     src_loo_strategy::Symbol        # leave-one-out residuals of deficient sketches: :prefix, :direct or :leverage
@@ -61,9 +65,11 @@ struct Groundstate_FiniteNormalizedITE <: AbstractAlgorithm
 
     # maxD: a single cap, or a stage schedule such as [100 => 8, 200 => 16, 200 => 32]
     function Groundstate_FiniteNormalizedITE(; maxD::Union{Int, Vector{Pair{Int, Int}}} = 16, order::Int = 4,
-                                             normalization::Symbol = :direct, partition_rtol::Float64 = 1e-10, cross_width::Int = 32, cross_cycles::Int = 2,
-                                             filter_tail_tol::Float64 = 1e-8, src_rtol::Float64 = 1e-11, src_sketch_cap::Int = 128,
-                                             src_oversampling::Int = 10,
+                                             normalization::Symbol = :direct, partition_rtol::Float64 = 1e-10,
+                                             cross_width_ratio::Real = 1.0, cross_width::Union{Nothing, Int} = nothing, cross_cycles::Int = 2,
+                                             filter_rank_ratio::Real = 0.5, filter_max_rank::Union{Nothing, Int} = nothing,
+                                             filter_tail_tol::Float64 = 1e-4, src_rtol::Float64 = 1e-11, src_sketch_ratio::Real = 2.0,
+                                             src_oversampling::Int = 0, src_sketch_cap::Int = typemax(Int),
                                              src_rank_threshold::Float64 = 1e-13, src_sketch_strategy::Symbol = :incremental,
                                              src_loo_strategy::Symbol = :prefix, src_prefix_storage::Symbol = :dense,
                                              src_checkpoint_interval::Int = 16, round_tol::Float64 = 1e-10, mpo_compress_tol::Float64 = 1e-12, n_assess::Int = 128,
@@ -73,8 +79,9 @@ struct Groundstate_FiniteNormalizedITE <: AbstractAlgorithm
         schedule = maxD isa Int ? [1 => maxD] : maxD
         (!isempty(schedule) && all(s -> s.first >= 1 && s.second >= 1, schedule)) || throw(ArgumentError("invalid cap schedule"))
         normalization in (:direct, :partition) || throw(ArgumentError("normalization should be :direct or :partition"))
-        return new(schedule, order, normalization, partition_rtol, cross_width, cross_cycles, filter_tail_tol, src_rtol, src_sketch_cap,
-                   src_oversampling, src_rank_threshold, src_sketch_strategy,
+        all(>(0), (cross_width_ratio, filter_rank_ratio, src_sketch_ratio)) || throw(ArgumentError("cap ratios should be positive"))
+        return new(schedule, order, normalization, partition_rtol, cross_width_ratio, cross_width, cross_cycles, filter_rank_ratio,
+                   filter_max_rank, filter_tail_tol, src_rtol, src_sketch_ratio, src_oversampling, src_sketch_cap, src_rank_threshold, src_sketch_strategy,
                    src_loo_strategy, src_prefix_storage, src_checkpoint_interval, round_tol, mpo_compress_tol, n_assess, post_warn, seed, convtol, maxiter, verbosity, timer_output, finalizer)
     end
 end
@@ -89,6 +96,15 @@ function cap_at(alg::Groundstate_FiniteNormalizedITE, ix::Int)
     return alg.maxD[end].second
 end
 
+# Cap dependent sizes of a stage with cap D_max (disorder_itebd production: cross width D_max, filter rank D_max/2, sketch
+# width 2 D_max, rounding to D_max): (cross width, filter rank cap, state sketch width cap), each at least 1 (2 for the sketch)
+function stage_sizes(alg::Groundstate_FiniteNormalizedITE, cap::Int)
+    width = something(alg.cross_width, max(1, round(Int, alg.cross_width_ratio * cap)))
+    filter_rank = something(alg.filter_max_rank, max(1, round(Int, alg.filter_rank_ratio * cap)))
+    sketch = max(2, min(alg.src_sketch_cap, round(Int, alg.src_sketch_ratio * cap) + alg.src_oversampling))
+    return width, filter_rank, sketch
+end
+
 # Per step diagnostics of Groundstate_FiniteNormalizedITE
 struct FiniteNormalizedITEInfo
     Es::Vector{Float64}                     # energy density
@@ -98,18 +114,42 @@ struct FiniteNormalizedITEInfo
     partition_met::Vector{Bool}             # every partition cut met partition_rtol (true for :direct)
     cross_max_phase::Vector{Float64}        # maximal |arg Z(w)| of the queried partition entries
     cross_negative_real::Vector{Int}        # number of queried partition entries with Re Z(w) < 0
+    cross_large_phase::Vector{Int}          # number of queried partition entries with |arg Z(w)| > π/2
     filter_ranks::Vector{Vector{Int}}       # bond dimensions of the filter
     filter_met::Vector{Bool}                # every filter cut met filter_tail_tol
     src_ranks::Vector{Vector{Int}}          # bond dimensions after SRC, before rounding
     src_cap_unmet::Vector{Int}              # number of cuts where the sketch cap was reached without meeting src_rtol
     bond_dimensions::Vector{Vector{Int}}    # bond dimensions of ψ after rounding
     rounding_errors::Vector{Float64}        # relative rounding error
+    rounding_met::Vector{Bool}              # rounding error ≤ round_tol (false when the cap truncates)
     residual_rms::Vector{Float64}           # RMS of log|Z(w)| of ψ over the assessment words
     residual_max::Vector{Float64}           # maximal |log|Z(w)|| of ψ over the assessment words
+    warnings::Vector{Vector{Symbol}}        # nonfatal warnings of the step (step_warnings)
 end
 
-FiniteNormalizedITEInfo() = FiniteNormalizedITEInfo(Float64[], Float64[], Int[], Vector{Int}[], Bool[], Float64[], Int[],
-                                                    Vector{Int}[], Bool[], Vector{Int}[], Int[], Vector{Int}[], Float64[], Float64[], Float64[])
+FiniteNormalizedITEInfo() = FiniteNormalizedITEInfo(Float64[], Float64[], Int[], Vector{Int}[], Bool[], Float64[], Int[], Int[],
+                                                    Vector{Int}[], Bool[], Vector{Int}[], Int[], Vector{Int}[], Float64[], Bool[],
+                                                    Float64[], Float64[], Vector{Symbol}[])
+
+# Nonfatal warnings of one step (as the disorder_itebd production runner records them):
+#   :partition_target_unmet     a partition cut missed partition_rtol (:partition only)
+#   :cross_large_phase          a queried Z(w) had |arg Z(w)| > π/2 (the cross uses |Z|)
+#   :filter_tail_target_unmet   a filter cut missed filter_tail_tol at the filter rank cap
+#   :physical_target_unmet      a state cut reached the sketch cap without meeting src_rtol
+#   :rounding_target_unmet      the rounding to D_max exceeded round_tol
+#   :post_invalid_residuals     a nonfinite normalization residual
+#   :post_residual_above_warn   max |log Z(w)| of the new state above post_warn
+function step_warnings(partition_met, finfo, src, residuals, post_warn)
+    w = Symbol[]
+    partition_met || push!(w, :partition_target_unmet)
+    finfo.cross.large_phase > 0 && push!(w, :cross_large_phase)
+    finfo.filter_met || push!(w, :filter_tail_target_unmet)
+    src.cap_unmet > 0 && push!(w, :physical_target_unmet)
+    src.rounding_met || push!(w, :rounding_target_unmet)
+    all(isfinite, residuals) || push!(w, :post_invalid_residuals)
+    maximum(abs, residuals) > post_warn && push!(w, :post_residual_above_warn)
+    return w
+end
 
 # Assessment words: every word if there are at most n of them, otherwise n words drawn from the disorder distribution,
 # ps[i] the distribution of site i
@@ -136,6 +176,7 @@ function groundstate(ψ0::FiniteDisorderMPS, Hs::DisorderMPOHam, dτ::Float64, a
     while (ϵ_conv > alg.convtol) && (ix+1 <= alg.maxiter)
         ix += 1
         cap = cap_at(alg, ix)
+        width, filter_rank, sketch_cap = stage_sizes(alg, cap)
         (alg.verbosity > 0) && (@info "Iteration $ix, cap = $cap")
         # Independent random streams for every role and step
         rng(role) = Xoshiro(hash((alg.seed, L, ix, role)))
@@ -152,13 +193,13 @@ function groundstate(ψ0::FiniteDisorderMPS, Hs::DisorderMPOHam, dτ::Float64, a
         end
 
         (alg.verbosity > 0) && (@info(crayon"cyan"("Normalization filter")))
-        @timeit to "normalization_filter" F, finfo = normalization_filter(ev; width = alg.cross_width, cycles = alg.cross_cycles, max_rank = cap, tail_tol = alg.filter_tail_tol, rng = rng(:cross), to = to)
+        @timeit to "normalization_filter" F, finfo = normalization_filter(ev; width = width, cycles = alg.cross_cycles, max_rank = filter_rank, tail_tol = alg.filter_tail_tol, rng = rng(:cross), to = to)
         (alg.verbosity > 1) && (@info(crayon"cyan"("Filter bond dimensions = $(finfo.filter_ranks), tail tolerance met = $(finfo.filter_met), max |arg Z| = $(finfo.cross.max_phase)")))
 
         (alg.verbosity > 0) && (@info(crayon"magenta"("Compress")))
         # Warm start from the previous sketch widths only within a stage
         previous_widths = (cap == previous_cap) ? widths : nothing
-        @timeit to "src_compress" ψ, src = src_compress(ψ, Us, F; maxD = cap, rtol = alg.src_rtol, sketch_cap = min(alg.src_sketch_cap, 2cap + alg.src_oversampling), rank_threshold = alg.src_rank_threshold, round_tol = alg.round_tol, previous_widths = previous_widths, sketch_strategy = alg.src_sketch_strategy, loo_strategy = alg.src_loo_strategy, prefix_storage = alg.src_prefix_storage, checkpoint_interval = alg.src_checkpoint_interval, rng = rng(:physical), to = to)
+        @timeit to "src_compress" ψ, src = src_compress(ψ, Us, F; maxD = cap, rtol = alg.src_rtol, sketch_cap = sketch_cap, rank_threshold = alg.src_rank_threshold, round_tol = alg.round_tol, previous_widths = previous_widths, sketch_strategy = alg.src_sketch_strategy, loo_strategy = alg.src_loo_strategy, prefix_storage = alg.src_prefix_storage, checkpoint_interval = alg.src_checkpoint_interval, rng = rng(:physical), to = to)
         widths, previous_cap = src.sketch_widths, cap
         (alg.verbosity > 1) && (@info(crayon"magenta"("Bond dimensions: before rounding = $(src.pre_round_ranks), after rounding = $(bond_dimensions(ψ)), rounding error = $(src.rounding_error)")))
 
@@ -166,6 +207,8 @@ function groundstate(ψ0::FiniteDisorderMPS, Hs::DisorderMPOHam, dτ::Float64, a
         rms, rmax = sqrt(mean(abs2, residuals)), maximum(abs, residuals)
         (alg.verbosity > 1) && (@info(crayon"magenta"("Normalization residuals: rms = $(rms), max = $(rmax)")))
         (rmax > alg.post_warn) && (@warn "Step $ix: maximal normalization residual $(rmax) exceeds $(alg.post_warn)")
+        warnings = step_warnings(partition_met, finfo, src, residuals, alg.post_warn)
+        (alg.verbosity > 1 && !isempty(warnings)) && (@info(crayon"yellow"("Warnings: $(warnings)")))
 
         @timeit to "energy_density" E = energy_density(ψ, Hs)
         ϵ_conv = abs(Eprev - E)/dτ
@@ -179,14 +222,17 @@ function groundstate(ψ0::FiniteDisorderMPS, Hs::DisorderMPOHam, dτ::Float64, a
         push!(info.partition_met, partition_met)
         push!(info.cross_max_phase, finfo.cross.max_phase)
         push!(info.cross_negative_real, finfo.cross.negative_real)
+        push!(info.cross_large_phase, finfo.cross.large_phase)
         push!(info.filter_ranks, finfo.filter_ranks)
         push!(info.filter_met, finfo.filter_met)
         push!(info.src_ranks, src.pre_round_ranks)
         push!(info.src_cap_unmet, src.cap_unmet)
         push!(info.bond_dimensions, bond_dimensions(ψ))
         push!(info.rounding_errors, src.rounding_error)
+        push!(info.rounding_met, src.rounding_met)
         push!(info.residual_rms, rms)
         push!(info.residual_max, rmax)
+        push!(info.warnings, warnings)
 
         (alg.verbosity > 0) && (@info(crayon"cyan"("Finalize")))
         @timeit to "finalizer" push!(data, alg.finalizer.f!(ψ, Hs))
