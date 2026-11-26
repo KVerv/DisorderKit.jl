@@ -9,6 +9,8 @@
 # For a sector-normalized state (Z(u) = 1) the shifted energy ⟨H₁⟩_u = E(u) - s(u) has zero prior mean and zero one-site
 # conditional means: s is the best additive (one-site) approximation of the energy function u ↦ E(u).
 # H₁ only changes the on-site slot D of the MPO (hamiltonian_mpo with onsite_shift), so its bond dimension is unchanged.
+# The residual energy E_res = R ⊙ Z⁻¹ needs the inverse-norm filter Z(u)^power (inverse_norm_filter, last section): a
+# direct per-word cross, real rounding in the L²(P) gauge and an admissibility check on probe words.
 
 #==========================================================================================
  One-site marginals of ⟨y|O|y⟩ by a forward and a backward sweep
@@ -104,3 +106,133 @@ function energy_shift(ψ::FiniteDisorderMPS, J::FiniteJordanMPO; to::TimerOutput
 end
 
 energy_shift(ψ::FiniteDisorderMPS, Hs::DisorderMPOHam; kwargs...) = energy_shift(ψ, FiniteJordanMPO(Hs, ψ.sectors); kwargs...)
+
+#==========================================================================================
+ Inverse-norm filter Z(u)^power with probe admissibility
+==========================================================================================#
+
+# Real scalar tensor trains as dense cores c[a, u, b] (the filters live on trivial sectors, so dense arrays are exact for
+# every sector type). In the L²(P) gauge the cores carry √p_u, so that the Frobenius norm of the train is ‖f‖_{L²(P)}.
+
+# Dense cores √p_u Re F[i][u] of a filter (the cross targets are real, so the filter is real up to rounding)
+function weighted_real_cores(F::FiniteDisorderFilter, ps::Vector{<:Vector{<:Real}})
+    map(1:length(F)) do i
+        Ms = [real(Matrix(dense_block(f))) for f in F[i]]
+        c = zeros(size(Ms[1], 1), length(Ms), size(Ms[1], 2))
+        for (u, M) in enumerate(Ms)
+            c[:, u, :] .= sqrt(ps[i][u]) .* M
+        end
+        c
+    end
+end
+
+# Left-orthonormalize the train exp(logc) c₁ ⋯ c_L in place by QR, the last core normalized. Returns the log of its
+# Frobenius norm (-Inf if it vanishes)
+function left_orthonormalize!(c::Vector{Array{Float64, 3}}, logc::Float64)
+    for i in 1:length(c)-1
+        m, q, n = size(c[i])
+        F = qr(reshape(c[i], m * q, n))
+        Q, R = Matrix(F.Q), F.R
+        peak = maximum(abs, R)
+        isfinite(peak) || throw(DomainError(peak, "nonfinite real tensor train"))
+        peak == 0 && return -Inf
+        c[i] = reshape(Q, m, q, size(Q, 2))
+        m′, q′, n′ = size(c[i+1])
+        c[i+1] = reshape((R ./ peak) * reshape(c[i+1], m′, q′ * n′), size(R, 1), q′, n′)
+        logc += log(peak)
+    end
+    tail = LinearAlgebra.norm(c[end])
+    isfinite(tail) || throw(DomainError(tail, "nonfinite real tensor train"))
+    tail == 0 && return -Inf
+    c[end] ./= tail
+    return logc + log(tail)
+end
+
+# Round the train exp(logc) c₁ ⋯ c_L to bond dimension at most cap (and its numerical support s > 1e-13 s₁) by a
+# right-to-left SVD sweep of the left-orthonormal form, optimal in the Frobenius norm of the cores (the L²(P) norm for
+# weighted cores). Returns (log norm of the rounded train, relative rounding error); c₁ carries the unit norm
+function round_real_train!(c::Vector{Array{Float64, 3}}, logc::Float64; cap::Int)
+    logc = left_orthonormalize!(c, logc)
+    isfinite(logc) || throw(DomainError(logc, "real tensor train has zero or nonfinite norm"))
+    discarded = 0.0
+    for i in length(c):-1:2
+        m, q, n = size(c[i])
+        U, s, V = svd(reshape(c[i], m, q * n))
+        keep = min(cap, max(1, count(>(1e-13 * s[1]), s)))
+        discarded += sum(abs2, s[keep+1:end])
+        c[i] = reshape(V[:, 1:keep]', keep, q, n)
+        m′, q′, _ = size(c[i-1])
+        c[i-1] = reshape(reshape(c[i-1], m′ * q′, m) * (U[:, 1:keep] .* s[1:keep]'), m′, q′, keep)
+    end
+    peak = LinearAlgebra.norm(c[1])
+    (isfinite(peak) && peak > 0) || throw(DomainError(peak, "real tensor train rounding has zero or nonfinite norm"))
+    c[1] ./= peak
+    return logc + log(peak), sqrt(discarded)
+end
+
+# Filter from weighted cores: divide out √p_u, every site rescaled to max |entry| 1
+function unweighted_filter(c::Vector{Array{Float64, 3}}, logc::Float64, ps, S::Type{<:ElementarySpace})
+    opp = map(enumerate(c)) do (i, ci)
+        m = maximum(abs, ci ./ reshape(sqrt.(ps[i]), 1, :, 1))
+        (isfinite(m) && m > 0) || throw(DomainError(m, "unusable filter core at site $i"))
+        logc += log(m)
+        [complex(trivial_tensor(ci[:, u, :] ./ (m * sqrt(ps[i][u])), S, (size(ci, 1),), (size(ci, 3),))) for u in eachindex(ps[i])]
+    end
+    return FiniteDisorderFilter(opp, logc)
+end
+
+# Filter f(u) ≈ Z(u)^power of ψ itself (power = -1: the inverse norm of the residual energy, -½: the norm reset), from a
+# direct per-word cross of width `width`, as in disorder_itebd's implicit normalization_filter:
+#   1. the cross must be admissible: no queried Z(u) with negative real part or |arg Z| > π/2, max |arg Z| <= max_phase;
+#   2. for every relative tail tolerance of the ladder (tail_tol, 1e-6, 1e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2) the cross is
+#      reconstructed (rank <= width) and rounded to max_rank in the L²(P) gauge (real part);
+#   3. a candidate is admissible when on nprobes words from the prior every f(u) is real positive, the log residuals
+#      (log f(u) - target(u)) / |power| are at most probe_tol and its log L²(P) norm is within scale_tol of the mean
+#      probe target; the admissible candidate with the smallest RMS probe residual is returned.
+# cap (nothing: none) soft-caps the targets, power·log Z → |power| cap tanh(log Z / cap) (soft_cap); the probes are
+# checked against the capped target. Throws a DomainError when the cross or every candidate is inadmissible.
+# Returns (FiniteDisorderFilter, info)
+function inverse_norm_filter(ψ::FiniteDisorderMPS; power::Real = -1.0, width::Int = 64, cycles::Int = 3, max_rank::Int = 32,
+                             tail_tol::Real = 1e-6, max_phase::Real = 0.5, cap = nothing, nprobes::Int = 64, probe_tol::Real = 0.25,
+                             scale_tol::Real = 5.0, rng::AbstractRNG = Random.default_rng(), to::TimerOutput = TimerOutput())
+    (isfinite(power) && power < 0) || throw(ArgumentError("power should be finite and negative"))
+    (isfinite(tail_tol) && tail_tol >= 0) || throw(ArgumentError("invalid tail tolerance"))
+    any(p -> any(<=(0), p), ψ.ps) && throw(ArgumentError("the inverse-norm filter requires strictly positive disorder probabilities"))
+    α = -power
+    ev = DirectEvaluator(ψ)
+    @timeit to "collect_nested_cross" H, K, diag, S = collect_nested_cross(ev; width = width, cycles = cycles, power = power, cap = cap,
+                                                                           rng = rng, to = to)
+    (diag.negative_real == 0 && diag.large_phase == 0 && diag.max_phase <= max_phase) ||
+        throw(DomainError(diag.max_phase, "inverse-norm cross inadmissible: $(diag.negative_real) negative real, " *
+                                          "$(diag.large_phase) large phase entries"))
+
+    words = assessment_words(ψ.ps, nprobes; rng = rng)
+    @timeit to "probes" target = power .* normalization_residuals(ψ, words)          # power log Z(u)
+    isnothing(cap) || (target = soft_cap.(target, α * cap))
+    mean_target = sum(target) / length(target)
+
+    ladder = tail_tol == 0 ? [0.0] : unique([tail_tol, 1e-6, 1e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2])
+    best = nothing
+    @timeit to "candidates" for tol in ladder
+        candidate = try
+            F0, = reconstruct_filter(H, K; max_rank = width, tail_tol = tol, S = S, to = to)
+            c = weighted_real_cores(F0, ψ.ps)
+            l2, rounding = round_real_train!(c, F0.log_scale; cap = max_rank)
+            F = unweighted_filter(c, l2, ψ.ps, S)
+            values = [filter_log_value(F, w) for w in words]
+            residual = (last.(values) .- target) ./ α
+            ok = all(v -> real(first(v)) > 0, values) && all(isfinite, residual) && abs(l2 - mean_target) <= scale_tol &&
+                 maximum(abs, residual) <= probe_tol
+            ok ? (rms = sqrt(sum(abs2, residual) / length(residual)), F = F, tol = tol, max = maximum(abs, residual),
+                  scale_gap = abs(l2 - mean_target), rounding = rounding) : nothing
+        catch err
+            err isa DomainError || rethrow()
+            nothing
+        end
+        isnothing(candidate) || (isnothing(best) || candidate.rms < best.rms) && (best = candidate)
+    end
+    isnothing(best) && throw(DomainError(tail_tol, "inverse-norm filter inadmissible on the probe words"))
+    info = (filter_ranks = bond_dimensions(best.F), tail_tol = best.tol, probe_rms = best.rms, probe_max = best.max,
+            scale_gap = best.scale_gap, rounding_error = best.rounding, cross = diag)
+    return best.F, info
+end

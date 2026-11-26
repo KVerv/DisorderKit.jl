@@ -57,20 +57,26 @@ function Base.:*(F::FiniteDisorderFilter, ψ::FiniteDisorderMPS)
     return FiniteDisorderMPS(opp, ψ.ps, ψ.sectors)
 end
 
-# log|f(w)| of the filter for word w: a row vector v: ℂ^1 ← ℂ^r swept through the sites, rescaled to max |entry| 1
-function filter_log_amplitude(F::FiniteDisorderFilter, word::AbstractVector{Int})
+# (f(w)/|f(w)|, log|f(w)|) of the filter for word w: a row vector v: ℂ^1 ← ℂ^r swept through the sites, rescaled to
+# max |entry| 1 ((0, -Inf) if it vanishes)
+function filter_log_value(F::FiniteDisorderFilter, word::AbstractVector{Int})
     E = trivial_space(F[1, 1], 1)
     v = ones(ComplexF64, E ← E)
     logv = F.log_scale
     for (i, p) in enumerate(word)
         v = v * F[i, p]
         m = LinearAlgebra.norm(v, Inf)
-        m == 0 && return -Inf
+        m == 0 && return zero(ComplexF64), -Inf
         v = v / m
         logv += log(m)
     end
-    return log(abs(tr(v))) + logv
+    t = ComplexF64(tr(v))
+    t == 0 && return zero(ComplexF64), -Inf
+    return t / abs(t), log(abs(t)) + logv
 end
+
+# log|f(w)| of the filter for word w
+filter_log_amplitude(F::FiniteDisorderFilter, word::AbstractVector{Int}) = last(filter_log_value(F, word))
 
 #==========================================================================================
  Conditional norms: log Z(w) of a FiniteDisorderMPS, word by word
@@ -331,16 +337,23 @@ end
  Step 3: the nested cross
 ==========================================================================================#
 
-# Nested QR-pivoted cross of the targets power·log|Z(w)|, with Z queried through the evaluator ev.
+# Soft cap of a target t = power·log|Z| at the bound b = |power| cap: b tanh(t / b), smooth and odd, so the filter follows
+# |Z|^power where |log Z| ≪ cap and saturates beyond (collapsed, negligible-prior words no longer drive the fit)
+soft_cap(t, bound) = bound * tanh(t / bound)
+
+# Nested QR-pivoted cross of the targets power·log|Z(w)| (soft capped at |log Z| ~ cap, nothing: no cap), with Z queried
+# through the evaluator ev.
 # left[i+1] holds the prefixes on sites 1..i, right[i+1] the suffixes on sites i+1..L. Every family is built by
 # extending its neighbour, so the families are nested. Returns the cut blocks H[i][a, b] = power·log|Z(left_i[a] ⊕ right_i[b])|
 # for i = 1..L-1, the site blocks K[i][p][a, c] = power·log|Z(left_{i-1}[a] ⊕ p ⊕ right_i[c])| for i = 1..L, the phase
 # diagnostics and the space type of the filter
-function collect_nested_cross(ev::CrossEvaluator; width::Int = 32, cycles::Int = 2, power::Real = -0.5,
+function collect_nested_cross(ev::CrossEvaluator; width::Int = 32, cycles::Int = 2, power::Real = -0.5, cap = nothing,
                               rng::AbstractRNG = Random.default_rng(), to::TimerOutput = TimerOutput())
     L = length(ev)
     diag = CrossDiagnostics()
-    targets(C, R) = power .* log_abs_partition(ev, C, R, diag)
+    isnothing(cap) || cap > 0 || throw(ArgumentError("cap should be positive"))
+    raw_targets(C, R) = power .* log_abs_partition(ev, C, R, diag)
+    targets(C, R) = isnothing(cap) ? raw_targets(C, R) : soft_cap.(raw_targets(C, R), abs(power) * cap)
 
     # Random initial suffixes, from right to left
     left = Vector{Any}(undef, L)
@@ -420,11 +433,13 @@ end
  Step 5: entry points
 ==========================================================================================#
 
-# Filter f(w) ≈ |Z(w)|^power (power = -½: the normalization filter) from the cross of an evaluator. Returns the filter
+# Filter f(w) ≈ |Z(w)|^power (power = -½: the normalization filter; cap: soft cap, see soft_cap) from the cross of an
+# evaluator. Returns the filter
 # and a NamedTuple with its bond dimensions, whether every cut met tail_tol and the phase diagnostics of the cross
 function normalization_filter(ev::CrossEvaluator; width::Int = 32, cycles::Int = 2, max_rank::Int = 32, tail_tol::Real = 1e-8,
-                              power::Real = -0.5, rng::AbstractRNG = Random.default_rng(), to::TimerOutput = TimerOutput())
-    @timeit to "collect_nested_cross" H, K, diag, S = collect_nested_cross(ev; width = width, cycles = cycles, power = power, rng = rng, to = to)
+                              power::Real = -0.5, cap = nothing, rng::AbstractRNG = Random.default_rng(), to::TimerOutput = TimerOutput())
+    @timeit to "collect_nested_cross" H, K, diag, S = collect_nested_cross(ev; width = width, cycles = cycles, power = power, cap = cap,
+                                                                           rng = rng, to = to)
     @timeit to "reconstruct_filter" F, ranks, met = reconstruct_filter(H, K; max_rank = max_rank, tail_tol = tail_tol, S = S, to = to)
     return F, (filter_ranks = ranks, filter_met = met, cross = diag)
 end

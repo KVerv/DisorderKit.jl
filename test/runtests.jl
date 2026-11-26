@@ -255,6 +255,44 @@ all_words(ψ) = [collect(w) for w in Iterators.product(eachindex.(ψ.ps)...)]
         end
     end
 
+    @testset "implicit ITE: inverse-norm filter" begin
+        perturbed(ψi, rng) = DisorderKit.FiniteDisorderMPS([[A + 0.3 * randn(rng, ComplexF64, space(A)) for A in ψi[i]] for i in 1:length(ψi)],
+                                                           ψi.ps, ψi.sectors)
+        Hs = DisorderKit.random_transverse_field_ising([1.0, 0.5], [1.0, 0.5])
+        Hf = DisorderKit.golden_chain([1.0, 0.5])
+        ψr = MPSKit.FiniteMPS(randn, ComplexF64, 6, space(Hf.Ds[1], 1), Vect[FibonacciAnyon](:I => 2, :τ => 2))
+        Random.seed!(1)                                    # the random isometries of the state
+        ψt = perturbed(DisorderKit.FiniteDisorderMPS(Hs, fill(0.25, 4), 6, 2, 4), Xoshiro(2))
+        for ψ in (ψt, perturbed(DisorderKit.FiniteDisorderMPS(ψr, Hf, [0.3, 0.7]), Xoshiro(5)))
+            words = [collect(Tuple(I)) for I in CartesianIndices(Tuple(length.(ψ.ps)))][:]
+            logZ = DisorderKit.normalization_residuals(ψ, words)
+            logf(F) = [DisorderKit.filter_log_amplitude(F, w) for w in words]
+            # a cross of width 64 enumerates every cut of L = 6: Z^power exactly
+            for power in (-1.0, -0.5)
+                F, info = DisorderKit.inverse_norm_filter(ψ; power, width = 64, max_rank = 64, rng = Xoshiro(1))
+                @test maximum(abs, logf(F) .- power .* logZ) < 1e-12
+                @test info.tail_tol == 1e-6 && info.probe_max < 1e-12 && info.cross.large_phase == 0
+            end
+            # soft cap: the filter follows the capped target
+            F, = DisorderKit.inverse_norm_filter(ψ; width = 64, max_rank = 64, cap = 0.5, rng = Xoshiro(1))
+            @test maximum(abs, logf(F) .- DisorderKit.soft_cap.(-logZ, 0.5)) < 1e-5
+        end
+        # Rank-limited: the ladder trades tail tolerance for admissible probes; a too strict probe tolerance fails closed
+        F, info = DisorderKit.inverse_norm_filter(ψt; width = 64, max_rank = 8, rng = Xoshiro(1))
+        @test maximum(info.filter_ranks) == 8 && info.probe_max <= 0.25 && info.rounding_error > 0
+        @test_throws DomainError DisorderKit.inverse_norm_filter(ψt; width = 64, max_rank = 8, probe_tol = 1e-3, rng = Xoshiro(1))
+        # The rounding is the L²(P)-optimal truncation of the weighted cores, its error the relative L²(P) error
+        F, = DisorderKit.inverse_norm_filter(ψt; width = 64, max_rank = 64, rng = Xoshiro(1))
+        c = DisorderKit.weighted_real_cores(F, ψt.ps)
+        l, err = DisorderKit.round_real_train!(c, F.log_scale; cap = 3)
+        Fr = DisorderKit.unweighted_filter(c, l, ψt.ps, ComplexSpace)
+        words = [collect(Tuple(I)) for I in CartesianIndices(Tuple(length.(ψt.ps)))][:]
+        P = [prod(ψt.ps[i][w[i]] for i in 1:6) for w in words]
+        f, fr = (map(w -> exp(DisorderKit.filter_log_amplitude(G, w)), words) for G in (F, Fr))
+        @test sqrt(sum(P .* (f .- fr) .^ 2) / sum(P .* f .^ 2)) ≈ err rtol = 1e-8
+        @test exp(l) ≈ sqrt(sum(P .* fr .^ 2)) rtol = 1e-10
+    end
+
     @testset "normalization filter: direct and partition, powers" begin
         # L = 4: every cut has at most 16 partial words on either side, so a cross of width 16 enumerates all words and the
         # filter |Z(w)|^power is exact (up to the partition compression for :partition)
