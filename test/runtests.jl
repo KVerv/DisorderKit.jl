@@ -319,6 +319,57 @@ all_words(ψ) = [collect(w) for w in Iterators.product(eachindex.(ψ.ps)...)]
         end
     end
 
+    @testset "implicit ITE: two-site linear solve" begin
+        # Dense MPO of one word (site 1 fastest, as dense_state)
+        function dense_mpo(H, word)
+            Ws = [ComplexF64.(convert(Array, H[i, p])) for (i, p) in enumerate(word)]
+            M = Ws[1][1, :, :, :]
+            for W in Ws[2:end]
+                @tensor N[s1, s2, t1, t2, j] := M[s1, t1, k] * W[k, s2, t2, j]
+                M = reshape(N, size(N, 1) * size(N, 2), size(N, 3) * size(N, 4), size(N, 5))
+            end
+            return M[:, :, 1]
+        end
+        perturbed(ψi, rng) = DisorderKit.FiniteDisorderMPS([[A + 0.3 * randn(rng, ComplexF64, space(A)) for A in ψi[i]] for i in 1:length(ψi)],
+                                                           ψi.ps, ψi.sectors)
+        Random.seed!(1)
+        Hs = DisorderKit.random_transverse_field_ising([1.0, 0.5], [1.0, 0.5])
+        ψt = perturbed(DisorderKit.FiniteDisorderMPS(Hs, fill(0.25, 4), 4, 2, 4), Xoshiro(2))
+        ψb, Hb, = u1_bh_state(; L = 4, nmax = 2)
+        dτ, θ = 0.5, 0.5
+        # At full rank the sweeps solve (I + θ dτ G(u)) x(u) = (I - (1-θ) dτ G(u)) y(u) for every word, G = H₁ - Re E_res
+        # (E_res = nothing: G = H₁), without symmetry and with U₁
+        for (ψ, H, rank) in ((ψt, Hs, 4), (ψt, Hs, 0), (ψb, Hb, 2))
+            J = DisorderKit.FiniteJordanMPO(H, ψ.sectors)
+            H1, E, info = DisorderKit.normalized_shift_and_energy(ψ, J; energy_rank = rank, filter_max_rank = 64, cross_width = 64,
+                                                                  rng = Xoshiro(1))
+            x, stats = DisorderKit.implicit_linear_step(ψ, J, info.shift, E; dτ, θ, maxD = 256, krylov_tol = 1e-13, krylov_maxiter = 400)
+            @test all(s -> s.misses == 0, stats)
+            words = [collect(Tuple(I)) for I in CartesianIndices(Tuple(length.(ψ.ps)))][:]
+            err = maximum(words) do w
+                G = dense_mpo(H1, w) - (isnothing(E) ? 0 : real(DisorderKit.scalar_value(E, w))) * I
+                xw = (I + θ * dτ * G) \ ((I - (1 - θ) * dτ * G) * dense_state(ψ, w))
+                norm(dense_state(x, w) - xw) / norm(xw)
+            end
+            @test err < 1e-10
+        end
+        # Truncated solve: the bond dimension is capped and the discarded weight reported
+        J = DisorderKit.FiniteJordanMPO(Hs, ψt.sectors)
+        _, E, info = DisorderKit.normalized_shift_and_energy(ψt, J; energy_rank = 4, filter_max_rank = 64, cross_width = 64, rng = Xoshiro(1))
+        x, stats = DisorderKit.implicit_linear_step(ψt, J, info.shift, E; dτ, θ, maxD = 3)
+        @test all(s -> s.keep_max <= 3 && s.discarded_max > 0, stats)
+        @test maximum(dim(space(x[i, 1], 3)) for i in 1:3) <= 3
+        # Anyons: one step of the golden chain lowers the energy
+        Hf = DisorderKit.golden_chain([1.0, 0.5])
+        ψf = DisorderKit.FiniteDisorderMPS(MPSKit.FiniteMPS(randn, ComplexF64, 6, space(Hf.Ds[1], 1), Vect[FibonacciAnyon](:I => 2, :τ => 2)),
+                                           Hf, [0.3, 0.7])
+        Jf = DisorderKit.FiniteJordanMPO(Hf, ψf.sectors)
+        _, E, info = DisorderKit.normalized_shift_and_energy(ψf, Jf; energy_rank = 4, filter_max_rank = 16, cross_width = 32, rng = Xoshiro(1))
+        x, stats = DisorderKit.implicit_linear_step(ψf, Jf, info.shift, E; dτ = 0.3, maxD = 16)
+        @test all(s -> s.misses == 0, stats)
+        @test DisorderKit.energy(x, Hf) < DisorderKit.energy(ψf, Hf) - 0.05
+    end
+
     @testset "normalization filter: direct and partition, powers" begin
         # L = 4: every cut has at most 16 partial words on either side, so a cross of width 16 enumerates all words and the
         # filter |Z(w)|^power is exact (up to the partition compression for :partition)

@@ -8,6 +8,7 @@ using TensorKit, MPSKit, BlockTensorKit, MatrixAlgebraKit
 using LinearAlgebra, StatsBase, Random
 using Crayons, TimerOutputs, ProgressBars
 using BenchmarkFreeFermions
+import KrylovKit
 
 const AbstractMPSTensor = AbstractTensorMap{T, S, 2, 1} where {T, S}
 const AbstractMPOTensor = AbstractTensorMap{T, S, 2, 2} where {T, S}
@@ -23,7 +24,8 @@ include("FiniteDisorderFilter.jl")     # normalization filter
 include("FiniteSRC.jl")                # streaming randomized compression
 include("FiniteSRCGraded.jl")          # its graded variant (any sector type: U₁, SU₂, anyons)
 include("FiniteNormalizedITE.jl")      # the ground-state algorithm
-include("ImplicitEnergy.jl")           # implicit ITE: one-site energy shift (and residual energy)
+include("ImplicitEnergy.jl")           # implicit ITE: one-site energy shift, inverse-norm filter, residual energy
+include("FiniteImplicitITE.jl")        # implicit ITE: the two-site linear solve
 include("FreeFermionEd.jl")            # exact free-fermion reference of the RTFIM
 
 end # module DisorderKit

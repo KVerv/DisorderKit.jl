@@ -16,9 +16,9 @@
  One-site marginals of ⟨y|O|y⟩ by a forward and a backward sweep
 ==========================================================================================#
 
-# Right MPO environment GR[a h; a'] (ket, MPO, bra bond), grown by one site
-mpo_transfer_right(GR::AbstractTensorMap, A::AbstractTensorMap, O::AbstractTensorMap) =
-    @plansor GR′[-1 -2; -3] := A[-1 2; 1] * O[-2 3; 2 4] * conj(A[-3 3; 5]) * GR[1 4; 5]
+# Right MPO environment GR[a h; a'] (ket, MPO, bra bond), grown by one site (ket A, operator O, bra Ab)
+mpo_transfer_right(GR::AbstractTensorMap, A::AbstractTensorMap, O::AbstractTensorMap, Ab::AbstractTensorMap = A) =
+    @plansor GR′[-1 -2; -3] := A[-1 2; 1] * O[-2 3; 2 4] * conj(Ab[-3 3; 5]) * GR[1 4; 5]
 
 # Right boundary environment of a chain whose last MPS and MPO bonds are one-dimensional
 mpo_boundary_right(A::AbstractTensorMap, O::AbstractTensorMap) =
