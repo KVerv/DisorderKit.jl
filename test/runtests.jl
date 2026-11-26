@@ -183,6 +183,36 @@ all_words(ψ) = [collect(w) for w in Iterators.product(eachindex.(ψ.ps)...)]
         @test 0 <= var < 1e-10
     end
 
+    @testset "implicit ITE: one-site energy shift" begin
+        # Marginals of the energy and the norm against enumeration of all words, on non-normalized states (the outer
+        # testset's locals, e.g. L, are not reassigned)
+        perturbed(ψi, rng) = DisorderKit.FiniteDisorderMPS([[A + 0.3 * randn(rng, ComplexF64, space(A)) for A in ψi[i]] for i in 1:length(ψi)],
+                                                           ψi.ps, ψi.sectors)
+        Hs = DisorderKit.random_transverse_field_ising([1.0, 0.5], [1.0, 0.5])
+        Hf = DisorderKit.golden_chain([1.0, 0.5])
+        ψr = MPSKit.FiniteMPS(randn, ComplexF64, 5, space(Hf.Ds[1], 1), Vect[FibonacciAnyon](:I => 2, :τ => 2))
+        for (ψ, H) in ((perturbed(DisorderKit.FiniteDisorderMPS(Hs, fill(0.25, 4), 4, 2, 4), Xoshiro(2)), Hs),
+                       (perturbed(DisorderKit.FiniteDisorderMPS(ψr, Hf, [0.3, 0.7]), Xoshiro(5)), Hf))
+            Ls = length(ψ)
+            J = DisorderKit.FiniteJordanMPO(H, ψ.sectors)
+            sh, H1 = DisorderKit.energy_shift(ψ, J)
+            words = [collect(Tuple(I)) for I in CartesianIndices(Tuple(length.(ψ.ps)))][:]
+            P(w) = prod(ψ.ps[i][w[i]] for i in 1:Ls)
+            mom = Dict(w => DisorderKit.conditional_energy_moments(ψ, w, J; second = false) for w in words)
+            Nw(w) = mom[w].E * exp(mom[w].logZ)
+            Zw(w) = exp(mom[w].logZ)
+            @test sh.mean ≈ sum(P(w) * Nw(w) for w in words) / sum(P(w) * Zw(w) for w in words) atol = 1e-12
+            for i in 1:Ls, p in eachindex(ψ.ps[i])
+                ws = filter(w -> w[i] == p, words)
+                @test sh.conditional[i][p] ≈ sum(P(w) * Nw(w) for w in ws) / sum(P(w) * Zw(w) for w in ws) atol = 1e-12
+                @test sh.epsilon[i][p] ≈ real(sh.conditional[i][p] - (Ls - 1) / Ls * sh.mean)
+            end
+            # H₁ = H - s(u) shifts every word energy by s(u)
+            @test all(w -> isapprox(DisorderKit.conditional_energy_moments(ψ, w, H1; second = false).E,
+                                    mom[w].E - DisorderKit.shift_value(sh, w); atol = 1e-12), words)
+        end
+    end
+
     @testset "normalization filter: direct and partition, powers" begin
         # L = 4: every cut has at most 16 partial words on either side, so a cross of width 16 enumerates all words and the
         # filter |Z(w)|^power is exact (up to the partition compression for :partition)

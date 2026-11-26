@@ -23,6 +23,7 @@ include("FiniteDisorderFilter.jl")     # normalization filter
 include("FiniteSRC.jl")                # streaming randomized compression
 include("FiniteSRCGraded.jl")          # its graded variant (any sector type: U₁, SU₂, anyons)
 include("FiniteNormalizedITE.jl")      # the ground-state algorithm
+include("ImplicitEnergy.jl")           # implicit ITE: one-site energy shift (and residual energy)
 include("FreeFermionEd.jl")            # exact free-fermion reference of the RTFIM
 
 end # module DisorderKit
