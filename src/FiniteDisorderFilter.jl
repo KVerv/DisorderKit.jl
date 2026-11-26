@@ -78,6 +78,12 @@ end
 # log|f(w)| of the filter for word w
 filter_log_amplitude(F::FiniteDisorderFilter, word::AbstractVector{Int}) = last(filter_log_value(F, word))
 
+# f(w) itself (a FiniteDisorderFilter is any scalar disorder MPS, e.g. also the residual energy of the implicit ITE)
+function scalar_value(F::FiniteDisorderFilter, word::AbstractVector{Int})
+    d, l = filter_log_value(F, word)
+    return l == -Inf ? zero(ComplexF64) : d * exp(l)
+end
+
 #==========================================================================================
  Conditional norms: log Z(w) of a FiniteDisorderMPS, word by word
 ==========================================================================================#
@@ -170,6 +176,13 @@ function sector_matrices(Z::ScalarPartition)
         λ += log(m)
     end
     return G, λ
+end
+
+# The unweighted scalar train w ↦ Z(w)/√P(w) of a weighted one (√P divided out per site and sector), as a
+# FiniteDisorderFilter
+function unweighted_train(Z::ScalarPartition)
+    G, λ = sector_matrices(Z)
+    return FiniteDisorderFilter([[complex(g) / sqrt(Z.ps[i][p]) for (p, g) in enumerate(Gi)] for (i, Gi) in enumerate(G)], λ)
 end
 
 # Cross evaluators: the nested cross (Step 3) only sees partial words through an evaluator ev, with the interface

@@ -293,6 +293,32 @@ all_words(ψ) = [collect(w) for w in Iterators.product(eachindex.(ψ.ps)...)]
         @test exp(l) ≈ sqrt(sum(P .* fr .^ 2)) rtol = 1e-10
     end
 
+    @testset "implicit ITE: residual energy" begin
+        perturbed(ψi, rng) = DisorderKit.FiniteDisorderMPS([[A + 0.3 * randn(rng, ComplexF64, space(A)) for A in ψi[i]] for i in 1:length(ψi)],
+                                                           ψi.ps, ψi.sectors)
+        Random.seed!(1)
+        Hs = DisorderKit.random_transverse_field_ising([1.0, 0.5], [1.0, 0.5])
+        Hf = DisorderKit.golden_chain([1.0, 0.5])
+        ψr = MPSKit.FiniteMPS(randn, ComplexF64, 5, space(Hf.Ds[1], 1), Vect[FibonacciAnyon](:I => 2, :τ => 2))
+        # E_res(u) = ⟨H₁⟩_u at full rank (16 for the RTFIM, 4 for the golden chain on L = 5); the L²(P) residual of
+        # ⟨H₁⟩_u - Re E_res(u) decreases with the rank, and rank 0 is the shift only
+        for (ψ, H, ranks) in ((perturbed(DisorderKit.FiniteDisorderMPS(Hs, fill(0.25, 4), 5, 2, 4), Xoshiro(2)), Hs, (0, 4, 8, 16)),
+                              (perturbed(DisorderKit.FiniteDisorderMPS(ψr, Hf, [0.3, 0.7]), Xoshiro(5)), Hf, (0, 2, 4)))
+            words = [collect(Tuple(I)) for I in CartesianIndices(Tuple(length.(ψ.ps)))][:]
+            P = [prod(ψ.ps[i][w[i]] for i in eachindex(w)) for w in words]
+            residuals = map(ranks) do D
+                H1, E, info = DisorderKit.normalized_shift_and_energy(ψ, H; energy_rank = D, filter_max_rank = 64, cross_width = 64,
+                                                                      rng = Xoshiro(1))
+                @test isnothing(E) == (D == 0)
+                e = [DisorderKit.conditional_energy_moments(ψ, w, H1; second = false).E for w in words]
+                r = isnothing(E) ? e : e .- real.(DisorderKit.scalar_value.(Ref(E), words))
+                sqrt(sum(P .* r .^ 2))
+            end
+            @test issorted(residuals; rev = true)
+            @test last(residuals) < 1e-12
+        end
+    end
+
     @testset "normalization filter: direct and partition, powers" begin
         # L = 4: every cut has at most 16 partial words on either side, so a cross of width 16 enumerates all words and the
         # filter |Z(w)|^power is exact (up to the partition compression for :partition)
