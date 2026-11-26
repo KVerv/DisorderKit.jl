@@ -271,3 +271,85 @@ function implicit_linear_step(ψ::FiniteDisorderMPS, J::FiniteJordanMPO, shift::
                              maxiter = krylov_maxiter, to = to)
     return unweighted_state(x, ψ), stats
 end
+
+#==========================================================================================
+ Variational norm reset and the full step
+==========================================================================================#
+
+# Best approximation z of f ⊙ x with bond dimension maxD in the prior-weighted norm (port of variational_filter_reset):
+# two-site sweeps in mixed canonical form, where the exact local optimum is the projection of f ⊙ x onto the frozen
+# environments (bra z, ket x, the filter f as a scalar layer), split by a truncated SVD. x are weighted cores, F an
+# unweighted filter (e.g. Z^(-1/2) of x). Returns the weighted cores z
+function variational_filter_reset(x::SectorCores, F::FiniteDisorderFilter; maxD::Int, sweeps::Int = 2)
+    L = length(x)
+    f, _ = energy_layers(F)                       # the filter cores with its scale spread over the sites
+    t = LocalTerm(false, f, true, 1.0)            # bra z (the "x" of the term), ket x (its "y")
+    z = right_canonicalize!([copy(xi) for xi in x])
+    target(GL, GR, i) = [apply_energy2(two_site(x[i][u1], x[i+1][u2]), GL, f[i][u1], f[i+1][u2], GR)
+                         for u1 in eachindex(x[i]), u2 in eachindex(x[i+1])]
+    for _ in 1:sweeps
+        GR, GL = right_environments(t, z, x), left_boundary(t, z)
+        for i in 1:L-1
+            z[i], z[i+1], = split_block(fuse_block(target(GL, GR[i+1], i)), length(x[i]), length(x[i+1]), maxD, :right)
+            GL = grow_left(t, GL, i, z, x)
+        end
+        GL, GR = left_environments(t, z, x), right_boundary(t, z)
+        for i in L-1:-1:1
+            z[i], z[i+1], = split_block(fuse_block(target(GL[i], GR, i)), length(x[i]), length(x[i+1]), maxD, :left)
+            GR = grow_right(t, GR, i + 1, z, x)
+        end
+    end
+    return z
+end
+
+# Every tensor of ψ finite (fail closed otherwise)
+function check_finite(ψ::FiniteDisorderMPS, what)
+    all(i -> all(A -> isfinite(LinearAlgebra.norm(A)), ψ[i]), 1:length(ψ)) || throw(DomainError(what, "nonfinite $what"))
+    return ψ
+end
+
+# RMS of log Z(u) over the words (0 for a sector-normalized state)
+rms_log_norm(ψ::FiniteDisorderMPS, words) = sqrt(sum(abs2, normalization_residuals(ψ, words)) / length(words))
+
+# One implicit imaginary time step of ψ (port of implicit_step):
+#   1. H₁ and the residual energy E_res (normalized_shift_and_energy; energy_rank, filter_max_rank, cross_width, cross_cycles,
+#      filter_tail_tol, max_phase, filter_cap as there);
+#   2. the linear solve M₊ x = M₋ y (implicit_linear_step; dτ, θ, maxD, sweeps, krylov_tol, krylov_maxiter);
+#   3. if words are given and the RMS of log Z(u) over them exceeds norm_reset_threshold, the norm reset: the filter
+#      Z^(-1/2) of x (inverse_norm_filter, power -½, same filter settings) and the variational fit of f ⊙ x at maxD
+#      (norm_reset_sweeps sweeps).
+# The stages draw from their own random streams (seeded from rng). Returns (FiniteDisorderMPS, info) with info the
+# EnergyShift, the residual energy stage infos, the per-sweep linear stats, the RMS log norms before and after the reset
+# (nothing without words), whether the reset ran and its filter info
+function implicit_step(ψ::FiniteDisorderMPS, J::FiniteJordanMPO; dτ::Real, θ::Real = 0.5, maxD::Int, sweeps::Int = 2,
+                       energy_rank::Int, filter_max_rank::Int = max(energy_rank, 1), cross_width::Int = 2 * filter_max_rank,
+                       cross_cycles::Int = 3, filter_tail_tol::Real = 1e-6, max_phase::Real = 0.5, filter_cap = nothing,
+                       krylov_tol::Real = 1e-10, krylov_maxiter::Int = 25, words = nothing, norm_reset_threshold = 0.02,
+                       norm_reset_sweeps::Int = 2, rng::AbstractRNG = Random.default_rng(), to::TimerOutput = TimerOutput())
+    length(ψ) >= 2 || throw(ArgumentError("the implicit step needs at least two sites"))
+    isnothing(words) || !isempty(words) || throw(ArgumentError("words should be nonempty when given"))
+    rng_energy, rng_filter = (Xoshiro(rand(rng, UInt64)) for _ in 1:2)
+    filter_kw = (width = cross_width, cycles = cross_cycles, max_rank = filter_max_rank, tail_tol = filter_tail_tol,
+                 max_phase = max_phase, cap = filter_cap)
+    @timeit to "shift_and_energy" _, E, einfo = normalized_shift_and_energy(ψ, J; energy_rank = energy_rank, filter_max_rank = filter_max_rank,
+                                                                            cross_width = cross_width, cross_cycles = cross_cycles,
+                                                                            filter_tail_tol = filter_tail_tol, max_phase = max_phase,
+                                                                            filter_cap = filter_cap, rng = rng_energy, to = to)
+    @timeit to "linear_step" φ, stats = implicit_linear_step(ψ, J, einfo.shift, E; dτ = dτ, θ = θ, maxD = maxD, sweeps = sweeps,
+                                                              krylov_tol = krylov_tol, krylov_maxiter = krylov_maxiter, to = to)
+    check_finite(φ, "implicit linear solution")
+    rms = isnothing(words) ? nothing : rms_log_norm(φ, words)
+    reset = !isnothing(rms) && !isnothing(norm_reset_threshold) && rms > norm_reset_threshold
+    post, finfo = nothing, nothing
+    if reset
+        @timeit to "reset_filter" F, finfo = inverse_norm_filter(φ; power = -0.5, filter_kw..., rng = rng_filter, to = to)
+        @timeit to "reset_projection" z = variational_filter_reset(weighted_tensors(φ), F; maxD = maxD, sweeps = norm_reset_sweeps)
+        φ = check_finite(unweighted_state(z, φ), "norm reset")
+        post = rms_log_norm(φ, words)
+    end
+    info = (shift = einfo.shift, energy = einfo, linear = stats, rms_log_norm = rms, reset = reset, post_reset_rms_log_norm = post,
+            reset_filter = finfo)
+    return φ, info
+end
+
+implicit_step(ψ::FiniteDisorderMPS, Hs::DisorderMPOHam; kwargs...) = implicit_step(ψ, FiniteJordanMPO(Hs, ψ.sectors); kwargs...)

@@ -370,6 +370,39 @@ all_words(ψ) = [collect(w) for w in Iterators.product(eachindex.(ψ.ps)...)]
         @test DisorderKit.energy(x, Hf) < DisorderKit.energy(ψf, Hf) - 0.05
     end
 
+    @testset "implicit ITE: norm reset and the full step" begin
+        perturbed(ψi, rng) = DisorderKit.FiniteDisorderMPS([[A + 0.3 * randn(rng, ComplexF64, space(A)) for A in ψi[i]] for i in 1:length(ψi)],
+                                                           ψi.ps, ψi.sectors)
+        Random.seed!(1)
+        Hs = DisorderKit.random_transverse_field_ising([1.0, 0.5], [1.0, 0.5])
+        ψt = perturbed(DisorderKit.FiniteDisorderMPS(Hs, fill(0.25, 4), 4, 2, 4), Xoshiro(2))
+        words = [collect(Tuple(I)) for I in CartesianIndices(Tuple(length.(ψt.ps)))][:]
+        # The reset is the best rank-maxD approximation of f ⊙ x: exact at full rank with the exact Z^(-1/2)
+        F, = DisorderKit.inverse_norm_filter(ψt; power = -0.5, width = 64, max_rank = 64, rng = Xoshiro(1))
+        x = DisorderKit.weighted_tensors(ψt)
+        rms(z) = DisorderKit.rms_log_norm(DisorderKit.unweighted_state(z, ψt), words)
+        @test DisorderKit.rms_log_norm(ψt, words) > 0.5
+        @test rms(DisorderKit.variational_filter_reset(x, F; maxD = 64)) < 1e-12
+        @test 0 < rms(DisorderKit.variational_filter_reset(x, F; maxD = 3)) < 0.5
+        # The full step: the reset runs above the threshold only, and then normalizes every word
+        kw = (dτ = 0.5, maxD = 64, energy_rank = 4, filter_max_rank = 64, cross_width = 64, words = words)
+        φ, info = DisorderKit.implicit_step(ψt, Hs; kw..., norm_reset_threshold = 0.0, rng = Xoshiro(3))
+        @test info.reset && info.rms_log_norm > 1 && info.post_reset_rms_log_norm < 1e-10
+        @test DisorderKit.rms_log_norm(φ, words) ≈ info.post_reset_rms_log_norm
+        φ, info = DisorderKit.implicit_step(ψt, Hs; kw..., norm_reset_threshold = nothing, rng = Xoshiro(3))
+        @test !info.reset && isnothing(info.post_reset_rms_log_norm) && isnothing(info.reset_filter)
+        @test length(info.linear) == 2 && all(s -> s.misses == 0, info.linear)
+        # Anyons: the golden chain, sampled words
+        Hf = DisorderKit.golden_chain([1.0, 0.5])
+        ψf = DisorderKit.FiniteDisorderMPS(MPSKit.FiniteMPS(randn, ComplexF64, 6, space(Hf.Ds[1], 1), Vect[FibonacciAnyon](:I => 2, :τ => 2)),
+                                           Hf, [0.3, 0.7])
+        wf = DisorderKit.assessment_words(ψf.ps, 32; rng = Xoshiro(2))
+        φ, info = DisorderKit.implicit_step(ψf, Hf; dτ = 0.3, maxD = 16, energy_rank = 4, filter_max_rank = 16, cross_width = 32,
+                                            words = wf, norm_reset_threshold = 0.0, rng = Xoshiro(3))
+        @test info.reset && info.post_reset_rms_log_norm < 1e-4
+        @test DisorderKit.energy(φ, Hf) < DisorderKit.energy(ψf, Hf)
+    end
+
     @testset "normalization filter: direct and partition, powers" begin
         # L = 4: every cut has at most 16 partial words on either side, so a cross of width 16 enumerates all words and the
         # filter |Z(w)|^power is exact (up to the partition compression for :partition)
