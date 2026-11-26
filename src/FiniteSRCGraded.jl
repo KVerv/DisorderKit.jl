@@ -20,7 +20,7 @@
 #
 # The Trivial (no symmetry) case keeps the dense code path of FiniteSRC.jl.
 
-is_graded(P::Source) = sectortype(spacetype(P.A[1][1])) !== Trivial
+is_graded(P::PhysicalSource) = sectortype(source_spacetype(P)) !== Trivial
 
 # Charges of the fused space V (the sectors in which a map into V can be nonzero)
 _charges(V) = Set(sectors(fuse(V)))

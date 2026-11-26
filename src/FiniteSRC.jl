@@ -1,4 +1,5 @@
-# Successive randomized compression (SRC) of the implicit products √P(w) Z(w) of W ψ and f ⊙ (W ψ), without forming them.
+# Successive randomized compression (SRC) of the implicit products √P(w) Z(w) of W ψ and f ⊙ (W ψ), without forming them,
+# and of the scalar functions of the implicit ITE: the energy √P(w) ⟨ψ_w|H_w|ψ_w⟩ and Hadamard products of scalar trains.
 # The step numbers refer to the SRC chapter of docs/FiniteNormalizedITE (Steps 0-7 and the section on the first cut i = L).
 #
 # Design: the SRC algorithm (Steps 1-7) is written as if the input were an explicit MPS with site tensors
@@ -55,21 +56,52 @@ struct PhysicalSource
     g::Vector{Vector{Float64}}
 end
 
-const Source = Union{PartitionSource, PhysicalSource}
+# √P(w) ⟨ψ_w|H_w|ψ_w⟩ from the three layers A, H, Ā (H an MPO, e.g. the shifted Hamiltonian H₁ of the implicit ITE);
+# physical index the sector u (n_i = q)
+struct EnergySource
+    A::Vector{<:Vector{<:AbstractMPSTensor}}
+    H::Vector{<:Vector{<:AbstractMPOTensor}}
+    g::Vector{Vector{Float64}}
+end
 
-Base.length(P::Source) = length(P.A)
+# Hadamard product g(w) a(w) b(w) of two scalar tensor trains given by their sector matrices a[i][u], b[i][u]
+# (ℂ^{D_{i-1}} ← ℂ^{D_i}, trivial sectors); physical index the sector u (n_i = q).
+# E.g. a = √P R (an energy SRC) and b = Z⁻¹ (an inverse-norm filter), g = 1
+struct PairSource
+    a::Vector{<:Vector{<:AbstractBondTensor}}
+    b::Vector{<:Vector{<:AbstractBondTensor}}
+    g::Vector{Vector{Float64}}
+end
+
+# Sources with a scalar output (physical index the sector u only), compressed partition-style
+const ScalarSource = Union{PartitionSource, EnergySource, PairSource}
+const Source = Union{ScalarSource, PhysicalSource}
+
+Base.length(P::Source) = length(P.g)
+
+# The layers of site i (sector 1), and the space type and scalar type of the source
+site_layers(P::PartitionSource, i::Int) = (P.A[i][1], P.W[i][1])
+site_layers(P::PhysicalSource, i::Int) = (P.A[i][1], P.W[i][1], P.f[i][1])
+site_layers(P::EnergySource, i::Int) = (P.A[i][1], P.H[i][1])
+site_layers(P::PairSource, i::Int) = (P.a[i][1], P.b[i][1])
+source_spacetype(P::Source) = spacetype(first(site_layers(P, 1)))
+site_scalartype(P::Source, i::Int) = promote_type(map(scalartype, site_layers(P, i))...)
 
 # Composite left bond V_i of site i: a ⊗ h ⊗ h' ⊗ a' (partition), x ⊗ a ⊗ h (physical, filter layer lowest)
 left_space(P::PartitionSource, i::Int) = space(P.A[i][1], 1) ⊗ space(P.W[i][1], 1) ⊗ space(P.W[i][1], 1)' ⊗ space(P.A[i][1], 1)'
 left_space(P::PhysicalSource, i::Int) = space(P.f[i][1], 1) ⊗ space(P.A[i][1], 1) ⊗ space(P.W[i][1], 1)
+left_space(P::EnergySource, i::Int) = space(P.A[i][1], 1) ⊗ space(P.H[i][1], 1) ⊗ space(P.A[i][1], 1)'
+left_space(P::PairSource, i::Int) = space(P.a[i][1], 1) ⊗ space(P.b[i][1], 1)
 
 # Composite right bond R_i of site i (= V_{i+1}); built from the domains so that R_L (one-dimensional) works too
 right_space(P::PartitionSource, i::Int) = domain(P.A[i][1])[1] ⊗ domain(P.W[i][1])[2] ⊗ domain(P.W[i][1])[2]' ⊗ domain(P.A[i][1])[1]'
 right_space(P::PhysicalSource, i::Int) = domain(P.f[i][1])[1] ⊗ domain(P.A[i][1])[1] ⊗ domain(P.W[i][1])[2]
+right_space(P::EnergySource, i::Int) = domain(P.A[i][1])[1] ⊗ domain(P.H[i][1])[2] ⊗ domain(P.A[i][1])[1]'
+right_space(P::PairSource, i::Int) = domain(P.a[i][1])[1] ⊗ domain(P.b[i][1])[1]
 
-# Physical legs X_i of site i: ℂ^q (partition) or (ℂ^d)' ⊗ ℂ^q (physical)
-physical_space(P::PartitionSource, i::Int) = ProductSpace(trivial_space(spacetype(P.A[i][1]), length(P.g[i])))
-physical_space(P::PhysicalSource, i::Int) = space(P.W[i][1], 2)' ⊗ trivial_space(spacetype(P.A[i][1]), length(P.g[i]))
+# Physical legs X_i of site i: ℂ^q (scalar sources) or (ℂ^d)' ⊗ ℂ^q (physical)
+physical_space(P::ScalarSource, i::Int) = ProductSpace(trivial_space(source_spacetype(P), length(P.g[i])))
+physical_space(P::PhysicalSource, i::Int) = space(P.W[i][1], 2)' ⊗ trivial_space(source_spacetype(P), length(P.g[i]))
 
 # Dimension n_i of the physical legs X_i
 physical_dim(P::Source, i::Int) = bond_dim(physical_space(P, i))
@@ -114,10 +146,11 @@ dense_view(t::AbstractTensorMap, dims...) = reshape(block(t, Trivial()), dims...
 # Step 1 primitive: J = M_i S, i.e. J[v; r x] = Σ_w M_i[v; w x] S[w; r].  S: R_i ← ℂ^{D_i}, J: V_i ← ℂ^{D_i} ⊗ X_i.
 # Partition: Σ_u e_u ⊗ g_u (A_u W_u W̄_u Ā_u S), e_u the sector-u basis covector on X_i.
 # Contract S with the four layers of sector u (bond legs unfused), weight g_u, write it into physical index u of J.
-# Only the trivial block of J is nonzero (ℂ^{D_i} and ℂ^q carry no charge, the network is invariant), for every sector type
-function apply_suffix(P::PartitionSource, i::Int, S::AbstractTensorMap)
+# Only the trivial block of J is nonzero (ℂ^{D_i} and ℂ^q carry no charge, the network is invariant), for every sector type.
+# The same for every scalar source, through its suffix_sector (weighted) and prefix_sector (unweighted)
+function apply_suffix(P::ScalarSource, i::Int, S::AbstractTensorMap)
     q = length(P.g[i])
-    T = promote_type(scalartype(S), scalartype(P.A[i][1]), scalartype(P.W[i][1]))
+    T = promote_type(scalartype(S), site_scalartype(P, i))
     J = zeros(T, left_space(P, i) ← domain(S) ⊗ physical_space(P, i))            # every sector u is written below
     Jb = dense_block(J)                                                           # trivial sector: everything for ℂ
     Jd = reshape(Jb, size(Jb, 1), :, q)                                           # J[v, r, u]
@@ -139,6 +172,28 @@ end
 function prefix_sector(P::PartitionSource, i::Int, u::Int, C::AbstractTensorMap)
     A, W = P.A[i][u], P.W[i][u]
     @plansor opt=true allocator=site_allocator X[-1; -2 -3 -4 -5] := C[-1; 1 3 5 7] * A[1 2; -2] * W[3 4; 2 -3] * conj(W[5 4; 6 -4]) * conj(A[7 6; -5])
+end
+
+# Energy source: S: R_i ← ℂ^D contracted with A_u, H_u, Ā_u of site i, weighted by g_u: V_i ← ℂ^D
+function suffix_sector(P::EnergySource, i::Int, u::Int, S::AbstractTensorMap)
+    A, H, g = P.A[i][u], P.H[i][u], P.g[i][u]
+    @plansor allocator=site_allocator X[-1 -2 -3; -4] := g * (((S[1 3 5; -4] * A[-1 2; 1]) * H[-2 4; 2 3]) * conj(A[-3 4; 5]))
+end
+
+function prefix_sector(P::EnergySource, i::Int, u::Int, C::AbstractTensorMap)
+    A, H = P.A[i][u], P.H[i][u]
+    @plansor allocator=site_allocator X[-1; -2 -3 -4] := ((C[-1; 1 3 5] * A[1 2; -2]) * H[3 4; 2 -3]) * conj(A[5 4; -4])
+end
+
+# Pair source: one sector matrix on each bond leg
+function suffix_sector(P::PairSource, i::Int, u::Int, S::AbstractTensorMap)
+    a, b, g = P.a[i][u], P.b[i][u], P.g[i][u]
+    @plansor X[-1 -2; -3] := g * a[-1; 1] * (b[-2; 2] * S[1 2; -3])
+end
+
+function prefix_sector(P::PairSource, i::Int, u::Int, C::AbstractTensorMap)
+    a, b = P.a[i][u], P.b[i][u]
+    @plansor X[-1; -2 -3] := (C[-1; 1 2] * a[1; -2]) * b[2; -3]
 end
 
 # Physical source: per sector u contract S with A_u, W_u, f_u, keep the spin leg s open,
@@ -172,9 +227,9 @@ prefix_layers(P::PhysicalSource, i::Int, u::Int, C::AbstractTensorMap) =
 # Partition: Σ_u (Diag(g_u Ω[u, :]) C) contracted with the four layers of u; the row weights commute with the
 # contraction, so they are applied to C (K × dim V_i) instead of the result.
 # The sector δ of M_i becomes the loop over u; no copy tensor needed
-function apply_prefix(P::PartitionSource, i::Int, C::AbstractTensorMap, Ω::AbstractMatrix)
+function apply_prefix(P::ScalarSource, i::Int, C::AbstractTensorMap, Ω::AbstractMatrix)
     K = codomain(C)[1]
-    T = promote_type(scalartype(C), eltype(Ω), scalartype(P.A[i][1]), scalartype(P.W[i][1]))
+    T = promote_type(scalartype(C), eltype(Ω), site_scalartype(P, i))
     out = zeros(T, K ← right_space(P, i))
     Xs = sector_map(eachindex(P.g[i])) do u           # the sectors in parallel, summed in order below
         Cw = DiagonalTensorMap(P.g[i][u] .* Ω[u, :], K) * C   # row k of C scaled by g_u Ω[u, k]
@@ -259,7 +314,7 @@ end
 # C_i = apply_prefix(P, i, C_{i-1}, randn(physical_dim(P, i), ncols)), rescaled per row
 function extend_prefixes!(store::PrefixStore, ncols::Int, top::Int)
     P, rng = store.P, store.rng
-    C = ones(ComplexF64, trivial_space(spacetype(P.A[1][1]), ncols) ← left_space(P, 1))   # C_0 = 1 for every new row (V_1 is one-dimensional)
+    C = ones(ComplexF64, trivial_space(source_spacetype(P), ncols) ← left_space(P, 1))   # C_0 = 1 for every new row (V_1 is one-dimensional)
     logs = zeros(ncols)                                           # log scale of every new row
     for i in 1:top
         if i > 1
@@ -707,7 +762,7 @@ function run_src(P::Source, rng::AbstractRNG; rtol::Real, sketch_cap::Int, rank_
     store = graded ? GradedPrefixStore(P, rng) : PrefixStore(P, rng; storage = prefix_storage, interval = checkpoint_interval)
     cores = Vector{AbstractTensorMap}(undef, L)
     widths, met = graded ? Vector{Any}(undef, L-1) : zeros(Int, L-1), trues(L-1)
-    S = ones(ComplexF64, right_space(P, L) ← oneunit(spacetype(P.A[L][1])))   # R_L is one-dimensional
+    S = ones(ComplexF64, right_space(P, L) ← oneunit(source_spacetype(P)))   # R_L is one-dimensional
     for i in L:-1:2
         previous_width = isnothing(previous_widths) ? nothing : previous_widths[i-1]
         cores[i], S, widths[i-1], met[i-1] = compress_cut!(P, store, S, i; rtol = rtol, cap = cap, rank_threshold = rank_threshold,
@@ -715,7 +770,7 @@ function run_src(P::Source, rng::AbstractRNG; rtol::Real, sketch_cap::Int, rank_
                                                            loo_strategy = loo_strategy, to = to)
         graded ? (store.C[i] = nothing) : release_prefix!(store, i)   # later cuts never use the prefixes of site i
     end
-    J1 = isomorphism(ComplexF64, oneunit(spacetype(P.A[1][1])), left_space(P, 1)) * apply_suffix(P, 1, S)   # 1 ← X_1 ⊗ ℂ^{D_1}, V_1 is one-dimensional
+    J1 = isomorphism(ComplexF64, oneunit(source_spacetype(P)), left_space(P, 1)) * apply_suffix(P, 1, S)   # 1 ← X_1 ⊗ ℂ^{D_1}, V_1 is one-dimensional
     cores[1] = core_from_basis(copy(J1'))
     cores = [c for c in cores]                                    # concrete element type
     pre_round_ranks = [bond_dim(domain(c)) for c in cores[1:L-1]]
@@ -773,6 +828,53 @@ src_partition(ψ::FiniteDisorderMPS, Us::FiniteDisorderMPO; kwargs...) = src_par
 
 # √P(w) Z(w) of ψ itself
 src_partition(ψ::FiniteDisorderMPS; kwargs...) = src_partition(ψ, identity_layers(ψ); kwargs...)
+
+# √P(w) ⟨ψ_w|H_w|ψ_w⟩ for an MPO H with the disorder sectors of ψ (e.g. H₁ of the implicit ITE), without forming H ψ.
+# Returns (ScalarPartition, info); round_rank (nothing: no rounding) and round_tol as in run_src
+function src_energy(ψ::FiniteDisorderMPS, H::FiniteDisorderMPO; max_rank::Int, rtol::Real = 1e-10, rank_threshold::Real = 1e-13,
+                    round_rank = nothing, round_tol::Real = 0.0, sketch_strategy::Symbol = :incremental, loo_strategy::Symbol = :prefix,
+                    prefix_storage::Symbol = :dense, checkpoint_interval::Int = 16,
+                    rng::AbstractRNG = Random.default_rng(), to::TimerOutput = TimerOutput())
+    any(p -> any(<=(0), p), ψ.ps) && throw(ArgumentError("SRC requires strictly positive disorder probabilities"))
+    length(H.opp) == length(ψ) || throw(ArgumentError("ψ and H should have the same length"))
+    @timeit to "product_setup" begin
+        A, la = rescale_layers(ψ.opp)
+        Hl, lh = rescale_layers(H.opp)
+        P = EnergySource(A, Hl, [sqrt.(p) for p in ψ.ps])
+    end
+    cores, info = run_src(P, rng; rtol = rtol, sketch_cap = max_rank, rank_threshold = rank_threshold, round_rank = round_rank,
+                          round_tol = round_tol, sketch_strategy = sketch_strategy, loo_strategy = loo_strategy,
+                          prefix_storage = prefix_storage, checkpoint_interval = checkpoint_interval, to = to)
+    return ScalarPartition(cores, 2 * la + lh, ψ.ps), info   # ket and bra carry the state scale
+end
+
+# Sector matrices and log scale of a scalar tensor train (each site divided by its largest entry)
+scalar_layers(Z::ScalarPartition) = sector_matrices(Z)
+function scalar_layers(F::FiniteDisorderFilter)
+    f, lf = rescale_layers(F.opp)
+    return f, lf + F.log_scale
+end
+
+# The Hadamard product a(w) b(w) of two scalar tensor trains, compressed by SRC (sketch up to max_rank, then rounded to
+# round_rank). a carries the prior weight √P(w) (a ScalarPartition, e.g. src_energy), b is unweighted (e.g. a
+# FiniteDisorderFilter, or a ScalarPartition whose weight is meant to multiply in). Returns (ScalarPartition, info)
+function src_scalar_pair(a::ScalarPartition, b::Union{ScalarPartition, FiniteDisorderFilter}; max_rank::Int, rtol::Real = 1e-12,
+                         rank_threshold::Real = 1e-13, round_rank = nothing, round_tol::Real = 0.0,
+                         sketch_strategy::Symbol = :incremental, loo_strategy::Symbol = :prefix,
+                         rng::AbstractRNG = Random.default_rng(), to::TimerOutput = TimerOutput())
+    length(a) == length(b) || throw(ArgumentError("a and b should have the same length"))
+    num_sectors(Z::ScalarPartition, i) = length(Z.ps[i])
+    num_sectors(F::FiniteDisorderFilter, i) = length(F[i])
+    all(i -> num_sectors(a, i) == num_sectors(b, i), 1:length(a)) || throw(ArgumentError("a and b should have the same disorder sectors"))
+    @timeit to "product_setup" begin
+        ga, la = scalar_layers(a)
+        gb, lb = scalar_layers(b)
+        P = PairSource(ga, gb, [ones(length(p)) for p in a.ps])
+    end
+    cores, info = run_src(P, rng; rtol = rtol, sketch_cap = max_rank, rank_threshold = rank_threshold, round_rank = round_rank,
+                          round_tol = round_tol, sketch_strategy = sketch_strategy, loo_strategy = loo_strategy, to = to)
+    return ScalarPartition(cores, la + lb, a.ps), info
+end
 
 # Compress f ⊙ (Us ψ) with SRC followed by rounding to at most maxD, without forming Us ψ.
 # Returns (FiniteDisorderMPS, info), unweighted (the √p_u are divided out again) and with the absolute scale restored.

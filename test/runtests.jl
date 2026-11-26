@@ -213,6 +213,48 @@ all_words(ψ) = [collect(w) for w in Iterators.product(eachindex.(ψ.ps)...)]
         end
     end
 
+    @testset "SRC: energy and scalar-pair sources" begin
+        perturbed(ψi, rng) = DisorderKit.FiniteDisorderMPS([[A + 0.3 * randn(rng, ComplexF64, space(A)) for A in ψi[i]] for i in 1:length(ψi)],
+                                                           ψi.ps, ψi.sectors)
+        Hs = DisorderKit.random_transverse_field_ising([1.0, 0.5], [1.0, 0.5])
+        Hf = DisorderKit.golden_chain([1.0, 0.5])
+        ψr = MPSKit.FiniteMPS(randn, ComplexF64, 5, space(Hf.Ds[1], 1), Vect[FibonacciAnyon](:I => 2, :τ => 2))
+        ψt = perturbed(DisorderKit.FiniteDisorderMPS(Hs, fill(0.25, 4), 5, 2, 4), Xoshiro(2))
+        for (ψ, H) in ((ψt, Hs), (perturbed(DisorderKit.FiniteDisorderMPS(ψr, Hf, [0.3, 0.7]), Xoshiro(5)), Hf))
+            Ls = length(ψ)
+            _, H1 = DisorderKit.energy_shift(ψ, H)
+            words = [collect(Tuple(I)) for I in CartesianIndices(Tuple(length.(ψ.ps)))][:]
+            sqrtP = [sqrt(prod(ψ.ps[i][w[i]] for i in 1:Ls)) for w in words]
+            mom = [DisorderKit.conditional_energy_moments(ψ, w, H1; second = false) for w in words]
+            # √P(w) ⟨ψ_w|H₁|ψ_w⟩
+            R, = DisorderKit.src_energy(ψ, H1; max_rank = 64, rtol = 1e-13, rng = Xoshiro(1))
+            ref = sqrtP .* [m.E * exp(m.logZ) for m in mom]
+            @test maximum(abs, [DisorderKit.scalar_value(R, w) for w in words] .- ref) < 1e-12 * maximum(abs, ref)
+            # R ⊙ Z⁻¹ = √P(w) E(w), with the exact inverse-norm filter of L = 5
+            F, = DisorderKit.normalization_filter(ψ; power = -1.0, max_rank = 64, width = 64, tail_tol = 1e-14, rng = Xoshiro(3))
+            E, = DisorderKit.src_scalar_pair(R, F; max_rank = 64, rng = Xoshiro(4))
+            ref = sqrtP .* [m.E for m in mom]
+            @test maximum(abs, [DisorderKit.scalar_value(E, w) for w in words] .- ref) < 1e-12 * maximum(abs, ref)
+            _, rinfo = DisorderKit.src_scalar_pair(R, F; max_rank = 64, round_rank = 1, rng = Xoshiro(4))
+            @test rinfo.rounding_error > 0
+        end
+        # Khatri-Rao prefix primitive against the explicit site tensor M_i : V_i ← R_i ⊗ X_i
+        A, = DisorderKit.rescale_layers(ψt.opp)
+        _, H1 = DisorderKit.energy_shift(ψt, Hs)
+        R, = DisorderKit.src_energy(ψt, H1; max_rank = 64, rng = Xoshiro(1))
+        G, = DisorderKit.sector_matrices(R)
+        g = [sqrt.(p) for p in ψt.ps]
+        for P in (DisorderKit.EnergySource(A, H1.opp, g), DisorderKit.PairSource(G, G, g)), i in 2:3
+            M = DisorderKit.dense(P, i)
+            q, dV, dR = length(g[i]), dim(DisorderKit.left_space(P, i)), dim(DisorderKit.right_space(P, i))
+            C = randn(Xoshiro(i), ComplexF64, ℂ^3 ← DisorderKit.left_space(P, i))
+            Ω = randn(Xoshiro(i), ComplexF64, q, 3)
+            Md, Cd = reshape(block(M, Trivial()), dV, dR, q), block(C, Trivial())
+            ref = [sum(Cd[k, v] * Md[v, w, x] * Ω[x, k] for v in 1:dV, x in 1:q) for k in 1:3, w in 1:dR]
+            @test block(DisorderKit.apply_prefix(P, i, C, Ω), Trivial()) ≈ ref
+        end
+    end
+
     @testset "normalization filter: direct and partition, powers" begin
         # L = 4: every cut has at most 16 partial words on either side, so a cross of width 16 enumerates all words and the
         # filter |Z(w)|^power is exact (up to the partition compression for :partition)

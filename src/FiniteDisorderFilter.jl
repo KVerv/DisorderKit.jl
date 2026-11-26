@@ -131,6 +131,21 @@ end
 Base.length(Z::ScalarPartition) = length(Z.cores)
 bond_dimensions(Z::ScalarPartition) = [bond_dim(space(c, 3)) for c in Z.cores[1:end-1]]
 
+# Value exp(log_scale) cores[1][:, w₁, :] ⋯ cores[L][:, w_L, :] of a scalar tensor train at the word w (0 if it vanishes)
+function scalar_value(Z::ScalarPartition, word::AbstractVector{Int})
+    v, logv = nothing, Z.log_scale
+    for (i, p) in enumerate(word)
+        c = Z.cores[i]
+        e = basis_ket(spacetype(c), length(Z.ps[i]), p)
+        @plansor g[r; s] := c[r x; s] * e[x]
+        v = isnothing(v) ? g : v * g
+        m = LinearAlgebra.norm(v, Inf)
+        m == 0 && return zero(ComplexF64)
+        v, logv = v / m, logv + log(m)
+    end
+    return ComplexF64(only(dense_block(v))) * exp(logv)
+end
+
 # Sector matrices G[i][p]: ℂ^{D_{Z,i-1}} ← ℂ^{D_{Z,i}} of the partition, every site divided by its largest entry.
 # Returns (G, λ) with √P(w) Z(w) = exp(λ) G[1][w₁] ⋯ G[L][w_L]
 function sector_matrices(Z::ScalarPartition)
