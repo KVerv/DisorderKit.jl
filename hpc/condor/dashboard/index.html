@@ -175,11 +175,6 @@ html:not(.models-ready) .m-only { display: none; }   /* until applyModel shows t
 <body>
 <header>
   <h1><span class="logo"></span>Condor sweeps</h1>
-  <select id="modelSel" title="Model: which simulation the sweep runs">
-    <option value="BHU1">U(1) Bose-Hubbard · fixed filling · any two axes</option>
-    <option value="BHCorr">Correlated Bose-Hubbard · no symmetry · t × μ</option>
-    <option value="BHRand">Random-hopping Bose-Hubbard · {t, t/3} · μ sweep</option>
-  </select>
   <select id="sweepSel" title="Sweeps on the laptop, on the access point or in the queue"></select>
   <span class="tagline" id="tagNow"></span>
   <span class="spacer"></span>
@@ -195,7 +190,7 @@ html:not(.models-ready) .m-only { display: none; }   /* until applyModel shows t
 <main>
   <div class="col">
     <section class="card" id="gridCard">
-      <h2>Sweep · <span id="modelNow"></span>, <span id="Lnow"></span></h2>
+      <h2>Sweep · <span id="modelNow"></span></h2>
       <div class="chips" id="chips"></div>
       <div class="progress" id="progress"></div>
       <div class="progress-label" id="progressLabel"></div>
@@ -212,7 +207,7 @@ html:not(.models-ready) .m-only { display: none; }   /* until applyModel shows t
       <div class="jobswrap" id="jobsBox"></div>
     </section>
     <section class="card plot">
-      <h2><span class="m-only m-BHCorr">Phase diagram</span><span class="m-only m-BHU1">Heatmap PNG</span><span class="m-only m-BHRand">ρ, κ, K vs μ</span> <span class="muted" id="plotTime" style="text-transform:none;letter-spacing:0;font-weight:400"></span></h2>
+      <h2>Entanglement scaling <span class="muted" id="plotTime" style="text-transform:none;letter-spacing:0;font-weight:400"></span></h2>
       <div id="plotBox"></div>
     </section>
   </div>
@@ -226,20 +221,12 @@ html:not(.models-ready) .m-only { display: none; }   /* until applyModel shows t
       <div class="action"><span class="name"><span class="step">2</span>Gather data</span>
         <button class="btn primary" data-act="gather">Gather<span class="count" id="gatherCount">0</span></button>
         <span class="desc" id="gatherDesc">Copies finished results to the laptop, then deletes them and their logs on the access point. A file is only deleted after it was copied completely.</span></div>
-      <div class="action"><span class="name"><span class="step">3</span><span class="m-only m-BHCorr">Phase-diagram plot</span><span class="m-only m-BHU1">Heatmap PNG</span><span class="m-only m-BHRand">ρ, κ, K vs μ</span></span>
+      <div class="action"><span class="name"><span class="step">3</span>Entanglement-scaling plot</span>
         <button class="btn" data-act="plot">Plot</button>
-        <span class="desc m-only m-BHU1">Saves the heatmap of the observable chosen in <b>Colour by</b> as a PNG (plots/ on the laptop, from the gathered data), restricted to the window below (bounds included; an empty bound means no limit, so empty fields plot every gathered point). Grey cells are grid points without a value. The colour scale spans the plotted points.
-          <span class="fields" style="grid-template-columns:repeat(4,1fr)">
-            <label><span id="pxLabel">x</span> min <input type="text" id="PXMIN"></label>
-            <label><span id="pxLabel2">x</span> max <input type="text" id="PXMAX"></label>
-            <label><span id="pyLabel">y</span> min <input type="text" id="PYMIN"></label>
-            <label><span id="pyLabel2">y</span> max <input type="text" id="PYMAX"></label>
-          </span></span>
-        <span class="desc m-only m-BHCorr">Runs the plot script on the laptop's data (κ, effective Luttinger parameter K, |⟨a⟩|², ρ, S_bstd, phases from κ and S_bstd, |⟨a⟩|² only for low κ with high S_bstd), using KAPPA_TOL, SBSTD_TOL and A2_TOL below.</span>
-        <span class="desc m-only m-BHRand">Runs hpc/plot_BoseHubbardRandomHopping_NormalizedITE.jl on the laptop's data: the density ρ and the effective Luttinger parameter K (left axis) and the compressibility κ = dρ/dμ (right axis, central differences between neighbouring μ) against μ/U in one figure; open markers are unconverged points.</span></div>
+        <span class="desc">Runs hpc/plot_RandomGoldenChain_HybridITE.jl on the laptop's data: S̄(L/2) against L (one colour per a, with the fit S̄ = (c/6) ln(2L/π) + s₀) and the local slope c(L) = 6 ΔS̄/Δln L between consecutive L, with the clean-chain c = 7/10 for reference. Open markers are unconverged points; LMIN (Observables &amp; plot) drops the smaller L from the fits.</span></div>
       <div class="action"><span class="name">Recompute observables</span>
         <button class="btn" data-act="recompute_obs">Recompute<span class="count" id="obsCount" style="background:var(--surface-3)">0</span></button>
-        <span class="desc">For points whose observables are missing or outdated (changed observables script, or another N_EDGE). Uploads only those states and runs observables-only jobs, several points per job (Points per obs job); the simulation is not rerun. Gather afterwards.</span></div>
+        <span class="desc">For points whose observables are missing or outdated (changed observables script, or a larger N_SAMPLES). Uploads only those states and runs observables-only jobs, several points per job (Points per obs job); the simulation is not rerun. Gather afterwards.</span></div>
       <div class="action"><span class="name">Remove held jobs</span>
         <button class="btn" data-act="remove_held">Remove held</button>
         <span class="desc">Read their log first (click a red point), then press Submit to run them again.</span></div>
@@ -254,7 +241,7 @@ html:not(.models-ready) .m-only { display: none; }   /* until applyModel shows t
       <div style="margin-top:12px; display:flex; gap:8px">
         <button class="btn small" id="logIte">Job log</button>
         <button class="btn small" id="logObs">Observables-job log</button>
-        <button class="btn small m-only m-BHU1" id="recomputePoint" title="Resubmit this point from scratch with a new random seed, also if it is converged">Recompute point</button>
+        <button class="btn small" id="recomputePoint" title="Resubmit this point from scratch with a new random seed, also if it is converged">Recompute point</button>
       </div>
       <pre class="log" id="pointLog" style="display:none"></pre>
     </section>
@@ -263,50 +250,30 @@ html:not(.models-ready) .m-only { display: none; }   /* until applyModel shows t
       <h2>Parameters</h2>
       <details open><summary>Sweep grid</summary>
         <div class="fields">
-          <label>L <input type="number" id="L" min="3" value="6"></label>
-          <label class="wide" style="grid-column:auto / span 2"><span>&nbsp;</span><span class="muted" id="gridCount"></span></label>
-          <label>x axis (columns) <select id="XAXIS"><option>t</option><option>U</option><option>Delta</option><option>Omega</option><option>r</option></select></label>
-          <label><span class="m-only m-BHU1 m-BHCorr">from</span><span class="m-only m-BHRand">t̄ (mean hopping)</span> <input type="text" id="x0" value="0.02"></label>
-          <label class="m-only m-BHU1 m-BHCorr">to <input type="text" id="x1" value="0.30"></label>
-          <label class="m-only m-BHU1 m-BHCorr">step <input type="text" id="xstep" value="0.02"></label>
-          <label>y axis (rows) <select id="YAXIS"><option>t</option><option>U</option><option selected>Delta</option><option>Omega</option><option>r</option></select></label>
-          <label>from <input type="text" id="y0" value="0"></label>
-          <label>to <input type="text" id="y1" value="0.6"></label>
-          <label>step <input type="text" id="ystep" value="0.1"></label>
+          <label class="wide">L (columns) <input type="text" id="LS" value="12 24 48 96" title="System lengths, space separated (integers)"></label>
+          <label class="wide">a (rows) <input type="text" id="AS" value="0.25 0.5 1.0" title="Second coupling of J ∈ {1, a}, space separated"></label>
+          <label class="wide"><span class="muted" id="gridCount"></span></label>
         </div>
-        <p class="hint m-only m-BHU1">Choose any two of t, U, Δ, Ω, r; the other parameters are fixed in Model. Values are formatted with 4 decimals in the file names.</p>
-        <p class="hint m-only m-BHCorr">This model sweeps t/U (columns) and μ/U (rows).</p>
-        <p class="hint m-only m-BHRand">Random hopping t or t/3 on every bond (probability 1/2 each), swept over μ/U (rows) at one mean hopping t̄ = 2t/3 (the hoppings are 1.5 t̄ and 0.5 t̄). It is the correlated model with Δ = 0, Ω = 0.5, r = 0 (fixed in Model), so it shares its scripts and data folder.</p></details>
+        <p class="hint">One job per point (L, a). Couplings J ∈ {1, a} with probability 1/2 each; a = 1 is the clean golden chain (c = 7/10). a is formatted with 4 decimals in the file names.</p></details>
       <details open><summary>Model <span class="muted">(sets the run tag)</span></summary>
         <div class="fields">
-          <label class="m-only m-BHU1">t <input type="text" id="T" value="0.1"></label>
-          <label>U <input type="text" id="U" value="1.0"></label>
-          <label>Δ (DELTA) <input type="text" id="DELTA" value="0.0"></label>
-          <label>Ω (OMEGA) <input type="text" id="OMEGA" value="0.0"></label>
-          <label>r (R) <input type="text" id="R" value="0.0"></label>
-          <label class="m-only m-BHU1">filling <input type="text" id="FILLING" value="1"></label>
-          <label>NMAX <input type="text" id="NMAX" value="4"></label>
-          <label>DTAU <input type="text" id="DTAU" value="0.05"></label>
-          <label>MAXD <input type="text" id="MAXD" value="16"></label>
+          <label title="Imaginary time of the explicit warm-up">TAU_WARM <input type="text" id="TAU_WARM" value="5.0"></label>
+          <label title="Step of the explicit warm-up">DTAU_WARM <input type="text" id="DTAU_WARM" value="0.05"></label>
+          <label title="Bond cap of the explicit warm-up">D_WARM <input type="text" id="D_WARM" value="8"></label>
+          <label title="Step of the implicit (Crank-Nicolson) stage">DTAU <input type="text" id="DTAU" value="1.0"></label>
+          <label title="Bond cap of the implicit stage">MAXD <input type="text" id="MAXD" value="16"></label>
         </div>
-        <p class="hint">Values are used verbatim in the run tag (write 0.0, not 0, to match earlier runs).
-          <span class="m-only m-BHU1">The two swept parameters are greyed out. At fixed filling N = filling·L the mean μ only adds a constant, so it is not a parameter; the site potentials are ±Δ.</span></p></details>
+        <p class="hint">Hybrid ITE as in examples/GoldenChain.jl: explicit normalized steps of DTAU_WARM up to τ = TAU_WARM at cap D_WARM from a random start, then implicit steps of DTAU at cap MAXD. Values are used verbatim in the run tag (write 1.0, not 1, to match earlier runs).</p></details>
       <details><summary>Convergence</summary>
         <div class="fields">
-          <label>MAXITER <input type="text" id="MAXITER" value="2000"></label>
-          <label>CONVTOL <input type="text" id="CONVTOL" value="1e-6"></label>
-          <label>CROSS_WIDTH <input type="text" id="CROSS_WIDTH" value="32"></label>
+          <label title="Maximal number of implicit steps (in total over resumed runs)">MAXITER <input type="text" id="MAXITER" value="30"></label>
+          <label>CONVTOL <input type="text" id="CONVTOL" value="1e-9"></label>
           <label class="check"><input type="checkbox" id="FORCE"> FORCE: resubmit every point, also finished ones</label>
         </div></details>
       <details><summary>Observables &amp; plot</summary>
         <div class="fields">
-          <label>N_SAMPLES <input type="text" id="N_SAMPLES" value="1000"></label>
-          <label>N_EDGE <input type="text" id="N_EDGE" value="2"></label>
-          <label class="m-only m-BHU1" title="Observables to compute (comma separated, empty: all that apply). Registered: diagnostics, entropy">OBS <input type="text" id="OBS" value="" placeholder="all"></label>
-          <span class="m-only m-BHCorr"></span>
-          <label class="m-only m-BHCorr">KAPPA_TOL <input type="text" id="KAPPA_TOL" value="0.05"></label>
-          <label class="m-only m-BHCorr">SBSTD_TOL <input type="text" id="SBSTD_TOL" value="0.05"></label>
-          <label class="m-only m-BHCorr">A2_TOL <input type="text" id="A2_TOL" value="0.05"></label>
+          <label title="Words for the disorder average of S(l): every word is enumerated if 2^(L-1) ≤ N_SAMPLES">N_SAMPLES <input type="text" id="N_SAMPLES" value="1000"></label>
+          <label title="Smallest L in the fits of the plot (empty: all)">LMIN <input type="text" id="LMIN" value="" placeholder="all"></label>
         </div></details>
       <details><summary>Resources per job</summary>
         <div class="fields">
@@ -342,35 +309,17 @@ const STATES = [
   ["held", "Held", "!"], ["failed", "Failed", "✕"], ["none", "Not submitted", ""]];
 const LABEL = Object.fromEntries(STATES.map(s => [s[0], s[1]]));
 const GLYPH = Object.fromEntries(STATES.map(s => [s[0], s[2]]));
-const OBS_LABEL = { done: "computed", outdated: "outdated (other script version or N_EDGE)", idle: "queued", running: "running",
+const OBS_LABEL = { done: "computed", outdated: "outdated (other script version)", idle: "queued", running: "running",
   held: "held", failed: "failed", none: "not computed" };
-// The models (the server's MODELS has their scripts). observables: [CSV column, label, error column, log scale]
-const AXIS_PARAM = { t: "T", U: "U", Delta: "DELTA", Omega: "OMEGA", r: "R" };
+// The model (the server's MODELS has its scripts). observables: [CSV column, label, error column, log scale]
 const MODELS = {
-  BHU1: { name: "U(1) Bose-Hubbard, fixed filling", params: ["T", "U", "DELTA", "OMEGA", "R", "FILLING", "NMAX", "DTAU", "MAXD"],
-    grid: ["XS", "YS"], plot: true,
-    axisLabel: { t: "t", U: "U", Delta: "Δ", Omega: "Ω", r: "r" },
-    observables: [["S_bar", "S̄  (bond-averaged entanglement entropy)", "S_bar_err"], ["S_bstd", "σ_S  (bond-to-bond std of S)", "S_bstd_err"],
-      ["E", "E/L  (energy density)"], ["eps_conv", "ϵ_conv  (convergence error)", null, true],
-      ["residual_max", "max |log Z(w)|  (normalization residual)", null, true]] },
-  BHCorr: { name: "correlated Bose-Hubbard", params: ["U", "R", "DELTA", "OMEGA", "NMAX", "DTAU", "MAXD"],
-    grid: ["TS", "MUS"], plot: true, fixedAxes: ["t", "mu"],
-    axisLabel: { t: "t/U", mu: "μ/U" },
-    observables: [["rho", "ρ  (density)"], ["S_avg", "S̄  (bulk entanglement entropy)"], ["S_bstd", "σ_S  (bond-to-bond std of S)", "S_bstd_err"],
-      ["K", "K  (effective Luttinger parameter)"], ["a2", "|⟨a⟩|²"], ["varS_avg", "Var[S]  (disorder variance)"],
-      ["eps_conv", "ϵ_conv  (convergence error)", null, true]] },
-  // A preset of BHCorr (same scripts and files): R, DELTA, OMEGA fixed, one t̄ column swept over μ, its own plot
-  BHRand: { name: "random-hopping Bose-Hubbard {t, t/3}", params: ["U", "R", "DELTA", "OMEGA", "NMAX", "DTAU", "MAXD"],
-    grid: ["TS", "MUS"], plot: true, fixedAxes: ["t", "mu"], oneColumn: true,
-    preset: { R: "0.0", DELTA: "0.0", OMEGA: "0.5" },
-    axisLabel: { t: "t̄/U", mu: "μ/U" },
-    observables: [["rho", "ρ  (density)"], ["K", "K  (effective Luttinger parameter)"], ["S_avg", "S̄  (bulk entanglement entropy)"],
-      ["S_bstd", "σ_S  (bond-to-bond std of S)", "S_bstd_err"], ["a2", "|⟨a⟩|²"], ["varS_avg", "Var[S]  (disorder variance)"],
-      ["eps_conv", "ϵ_conv  (convergence error)", null, true]] },
+  RGC: { name: "random golden chain", params: ["TAU_WARM", "DTAU_WARM", "D_WARM", "DTAU", "MAXD"],
+    grid: ["LS", "AS"], plot: true, axisLabel: { L: "L", a: "a" },
+    observables: [["S_mid", "S̄(L/2)  (middle-bond entanglement entropy)", "S_mid_err"], ["E", "E/L  (energy density)"],
+      ["eps_conv", "ϵ_conv  (convergence error)", null, true], ["nsteps", "implicit steps"]] },
 };
-const FIELDS = ["L", "x0", "x1", "xstep", "y0", "y1", "ystep", "XAXIS", "YAXIS", "T", "U", "R", "DELTA", "OMEGA", "FILLING", "NMAX",
-  "DTAU", "MAXD", "MAXITER", "CONVTOL", "CROSS_WIDTH", "PPN", "OBS_PPN", "OBS_CHUNK", "MEM", "REQUIREMENTS", "N_SAMPLES", "N_EDGE",
-  "OBS", "KAPPA_TOL", "SBSTD_TOL", "A2_TOL", "PXMIN", "PXMAX", "PYMIN", "PYMAX"];
+const FIELDS = ["LS", "AS", "TAU_WARM", "DTAU_WARM", "D_WARM", "DTAU", "MAXD", "MAXITER", "CONVTOL", "PPN", "OBS_PPN", "OBS_CHUNK",
+  "MEM", "REQUIREMENTS", "N_SAMPLES", "LMIN"];
 const CHECKS = ["FORCE", "NICE"];
 const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
@@ -378,8 +327,7 @@ const store = {
 };
 let status = null, selected = null, sweeps = [], task = null, taskSeen = 0, loading = false;
 let progress = new Map(), progressTime = null;   // live phase/step of running jobs, by "x|y" (from /api/progress)
-let model = store.get("model", "BHU1");
-if (!MODELS[model]) model = "BHU1";
+const model = "RGC";
 
 // ---- theme
 function setTheme(t) {
@@ -398,77 +346,31 @@ function form() {
   return f;
 }
 function setForm(f) {
-  // forms saved before the generic axes: t0/t1/tstep, m0/m1/mstep
-  const old = { t0: "x0", t1: "x1", tstep: "xstep", m0: "y0", m1: "y1", mstep: "ystep" };
-  for (const [o, n] of Object.entries(old)) if (f[o] !== undefined && f[n] === undefined) f[n] = f[o];
   for (const k of FIELDS) if (f[k] !== undefined) $(k).value = f[k];
   for (const k of CHECKS) if (f[k] !== undefined) $(k).checked = f[k];
 }
-function axesOf(m, f) { return MODELS[m].fixedAxes || [f.XAXIS, f.YAXIS]; }
+function axesOf(m, f) { return ["L", "a"]; }
 const axisLabel = (m, a) => MODELS[m].axisLabel[a] || a;
-// Tags: BHCorr as built by hpc/BoseHubbardCorrelated_NormalizedITE.jl; BHU1 as bhu1_tag in server.py (the server checks it)
-function tagOf(m, f) {
-  if (m === "BHCorr" || m === "BHRand") return `U${f.U}_r${f.R}_Delta${f.DELTA}_Omega${f.OMEGA}_nmax${f.NMAX}_dtau${f.DTAU}_D${f.MAXD}`;
-  const [X, Y] = axesOf(m, f);
-  const fixed = ["t", "U", "Delta", "Omega", "r"].filter(a => a !== X && a !== Y).map(a => `${a}${f[AXIS_PARAM[a]]}`);
-  return [`${X}-${Y}`, ...fixed, `f${f.FILLING}`, `nmax${f.NMAX}`, `dtau${f.DTAU}`, `D${f.MAXD}`].join("_");
-}
+// Tag as rgc_tag in server.py (the server checks it)
+function tagOf(m, f) { return `L-a_tw${f.TAU_WARM}_dtw${f.DTAU_WARM}_Dw${f.D_WARM}_dt${f.DTAU}_D${f.MAXD}`; }
 function parseTag(m, tag) {
-  if (m === "BHCorr" || m === "BHRand") {
-    const r = tag.match(/^U(.+)_r(.+)_Delta(.+)_Omega(.+)_nmax(\d+)_dtau(.+)_D(\d+)$/);
-    return r ? { U: r[1], R: r[2], DELTA: r[3], OMEGA: r[4], NMAX: r[5], DTAU: r[6], MAXD: r[7] } : null;
-  }
-  const parts = tag.split("_"), ax = (parts.shift() || "").match(/^([A-Za-z]+)-([A-Za-z]+)$/);
-  if (!ax) return null;
-  const out = { XAXIS: ax[1], YAXIS: ax[2] };
-  const key = { t: "T", U: "U", Delta: "DELTA", Omega: "OMEGA", r: "R", f: "FILLING", nmax: "NMAX", dtau: "DTAU", D: "MAXD" };
-  for (const p of parts) {
-    const r = p.match(/^(Delta|Omega|dtau|nmax|t|U|r|f|D)(.+)$/);
-    if (!r) return null;
-    out[key[r[1]]] = r[2];
-  }
-  return out;
+  const r = tag.match(/^L-a_tw(.+)_dtw(.+)_Dw(\d+)_dt(.+)_D(\d+)$/);
+  return r ? { TAU_WARM: r[1], DTAU_WARM: r[2], D_WARM: r[3], DTAU: r[4], MAXD: r[5] } : null;
 }
-function seq(a, b, s) {
-  a = parseFloat(a); b = parseFloat(b); s = parseFloat(s);
-  if (![a, b, s].every(Number.isFinite) || s <= 0 || b < a) return [];
-  const n = Math.floor((b - a) / s + 1e-9) + 1;
-  return Array.from({ length: Math.min(n, 400) }, (_, i) => (a + i * s).toFixed(4));
+// Grid values as in the file names: L integers, a with 4 decimals (sorted, duplicates dropped)
+function values(s, ints) {
+  const vs = String(s).split(/[\s,]+/).map(parseFloat).filter(Number.isFinite).filter(v => !ints || v >= 2);
+  return [...new Set(vs.map(v => ints ? String(Math.round(v)) : v.toFixed(4)))].sort((a, b) => a - b).slice(0, 400);
 }
-function current() { const f = form(); return { model, tag: tagOf(model, f), L: parseInt(f.L, 10), f, axes: axesOf(model, f) }; }
-function saveForm() { const c = current(); store.set("model", model); store.set(`form:${model}`, c.f); store.set(`sweep:${model}:${c.tag}:L${c.L}`, c.f); }
-function plannedGrid(f) { return { xs: MODELS[model].oneColumn ? seq(f.x0, f.x0, 1) : seq(f.x0, f.x1, f.xstep), ys: seq(f.y0, f.y1, f.ystep) }; }
-const mine = (c) => status && status.model === c.model && status.tag === c.tag && status.L === c.L;
-const sweepQuery = (c) => `model=${c.model}&tag=${encodeURIComponent(c.tag)}&L=${c.L}`;
+function current() { const f = form(); return { model, tag: tagOf(model, f), f, axes: axesOf(model, f) }; }
+function saveForm() { const c = current(); store.set("model", model); store.set(`form:${model}`, c.f); store.set(`sweep:${model}:${c.tag}`, c.f); }
+function plannedGrid(f) { return { xs: values(f.LS, true), ys: values(f.AS, false) }; }
+const mine = (c) => status && status.model === c.model && status.tag === c.tag;
+const sweepQuery = (c) => `model=${c.model}&tag=${encodeURIComponent(c.tag)}`;
 
-// Model-dependent parts of the page: fields of the other model hidden, the swept parameters greyed out
+// Colour-by options of the model
 function applyModel() {
-  $("modelSel").value = model;
-  document.querySelectorAll(".m-only").forEach(el => el.style.display = el.classList.contains(`m-${model}`) ? "" : "none");
   document.documentElement.classList.add("models-ready");
-  const c = current(), fixed = MODELS[model].fixedAxes;
-  for (const k of ["XAXIS", "YAXIS"]) $(k).disabled = !!fixed;
-  if (fixed) {
-    for (const [k, a] of [["XAXIS", "t"], ["YAXIS", "mu"]]) {
-      if (![...$(k).options].some(o => o.value === a)) $(k).add(new Option(a, a));
-      $(k).value = a;
-    }
-  } else {
-    for (const k of ["XAXIS", "YAXIS"]) [...$(k).options].filter(o => o.value === "mu").forEach(o => o.remove());
-    if (!AXIS_PARAM[$("XAXIS").value]) $("XAXIS").value = "t";
-    if (!AXIS_PARAM[$("YAXIS").value] || $("YAXIS").value === $("XAXIS").value)
-      $("YAXIS").value = Object.keys(AXIS_PARAM).find(a => a !== $("XAXIS").value);
-  }
-  for (const [a, k] of Object.entries(AXIS_PARAM)) {
-    const swept = !fixed && c.axes.includes(a);
-    $(k).disabled = swept;
-    $(k).title = swept ? "swept: the values come from the sweep grid" : "";
-  }
-  for (const [k, v] of Object.entries(MODELS[model].preset || {})) {   // fixed by the model
-    $(k).value = v;
-    $(k).disabled = true;
-    $(k).title = "fixed by this model";
-  }
   const obs = MODELS[model].observables, sel = $("colorSel"), want = store.get(`color:${model}`, "state");
   sel.innerHTML = `<option value="state">job state</option>` + obs.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join("");
   sel.value = obs.some(o => o[0] === want) ? want : "state";
@@ -505,21 +407,20 @@ async function loadSweeps() {
   renderSweepSel();
 }
 function renderSweepSel() {
-  const c = current(), sel = $("sweepSel"), key = `${c.model}|${c.tag}|${c.L}`;
-  const opts = sweeps.filter(s => s.model === c.model).map(s => [`${s.model}|${s.tag}|${s.L}`, `L=${s.L} · ${s.tag} · ${s.n_states} on laptop` +
+  const c = current(), sel = $("sweepSel"), key = `${c.model}|${c.tag}`;
+  const opts = sweeps.filter(s => s.model === c.model).map(s => [`${s.model}|${s.tag}`, `${s.tag} · ${s.n_states} on laptop` +
     (s.on_remote ? ` · ${s.on_remote} to gather` : "") + (s.queued ? ` · ${s.queued} in queue` : "")]);
-  if (!opts.some(o => o[0] === key)) opts.unshift([key, `L=${c.L} · ${c.tag} · new sweep (from the parameters)`]);
+  if (!opts.some(o => o[0] === key)) opts.unshift([key, `${c.tag} · new sweep (from the parameters)`]);
   sel.innerHTML = opts.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("");
   sel.value = key;
 }
 async function refresh(fresh) {
   if (loading) return;
   const c = current();
-  if (c.axes[0] === c.axes[1]) { render(); return; }
   loading = true;
   $("updated").innerHTML = '<span class="spin"></span> updating…';
   try {
-    status = await api(`/api/status?${sweepQuery(c)}&n_edge=${encodeURIComponent(c.f.N_EDGE)}${fresh ? "&fresh=1" : ""}`);
+    status = await api(`/api/status?${sweepQuery(c)}${fresh ? "&fresh=1" : ""}`);
     $("updated").textContent = "updated " + new Date(status.time * 1000).toLocaleTimeString();
     if (!$("banner").textContent.startsWith("No ")) banner("");
   } catch (e) {
@@ -568,15 +469,14 @@ function pointsShown() {
   return [...map.values()];
 }
 function render() {
-  if (!$("modelSel")) return;
+  if (!$("grid")) return;
   const c = current();
   $("tagNow").textContent = c.tag;
   $("modelNow").textContent = MODELS[model].name;
-  $("Lnow").textContent = `L = ${c.L}`;
   const pts = pointsShown();
   const { xs, ys } = plannedGrid(c.f);
-  const same = c.axes[0] === c.axes[1];
-  $("gridCount").textContent = same ? "choose two different axes" :
+  const same = !xs.length || !ys.length;
+  $("gridCount").textContent = same ? "enter at least one L and one a" :
     `${xs.length} (${axisLabel(model, c.axes[0])}) × ${ys.length} (${axisLabel(model, c.axes[1])}) = ${xs.length * ys.length} points`;
   const counts = {}; for (const p of pts) counts[p.state] = (counts[p.state] || 0) + 1;
   const obsDone = pts.filter(p => p.obs === "done").length;
@@ -605,7 +505,7 @@ function render() {
     const q = (k) => document.querySelector(`[data-act="${k}"]`);
     q("remove_held").disabled = !counts.held;
     q("recompute_obs").disabled = !obsTodo;
-    q("plot").disabled = !onLaptop || !MODELS[model].plot || (model === "BHU1" && $("colorSel").value === "state");
+    q("plot").disabled = !onLaptop;
     q("remove_all").disabled = !((counts.idle || 0) + (counts.running || 0) + (counts.held || 0));
     q("gather").disabled = !toGather;
   }
@@ -613,25 +513,16 @@ function render() {
 }
 let plotKey = "";
 function renderPlot(c) {
-  const u1 = model === "BHU1", obs = u1 ? $("colorSel").value : "";
-  if (u1) {   // window fields: the axis names, the planned grid's range as placeholder
-    const [X, Y] = c.axes;
-    for (const id of ["pxLabel", "pxLabel2"]) $(id).textContent = axisLabel(model, X);
-    for (const id of ["pyLabel", "pyLabel2"]) $(id).textContent = axisLabel(model, Y);
-    for (const id of ["PXMIN", "PXMAX", "PYMIN", "PYMAX"]) $(id).placeholder = "all";
-  }
-  const mt = mine(c) ? (status.plot_mtimes || {})[obs] ?? null : null;
-  const key = `${c.model}|${c.tag}|${c.L}|${obs}|${mt}`;
+  const mt = mine(c) ? status.plot_mtime : null;
+  const key = `${c.model}|${c.tag}|${mt}`;
   if (key === plotKey) return;
   plotKey = key;
   $("plotTime").textContent = mt ? "· made " + new Date(mt * 1000).toLocaleString() : "";
-  const what = u1 ? `heatmap of ${obs}` : model === "BHRand" ? "ρ, κ and K against μ" : "phase diagram";
   $("plotBox").innerHTML = mt
-    ? `<img alt="${esc(what)} of ${esc(c.tag)}, L = ${c.L}" src="/api/plot?${sweepQuery(c)}${u1 ? "&obs=" + encodeURIComponent(obs) : ""}&v=${mt}">`
-    : u1 && obs === "state"
-      ? `<div class="placeholder">Choose an observable in <b>Colour by</b>, then press <b>Plot</b>.</div>`
-      : `<div class="placeholder">No ${u1 ? "PNG of " + esc(obs) : "plot"} yet. Gather the data, then press <b>Plot</b>.</div>`;
+    ? `<img alt="Entanglement scaling of ${esc(c.tag)}" src="/api/plot?${sweepQuery(c)}&v=${mt}">`
+    : `<div class="placeholder">No plot yet. Gather the data, then press <b>Plot</b>.</div>`;
 }
+const tick = (v) => Number.isInteger(+v) ? String(+v) : (+v).toFixed(2);
 function renderGrid(pts, c) {
   const xset = [...new Set(pts.map(p => p.x))].sort((a, b) => a - b);
   const yset = [...new Set(pts.map(p => p.y))].sort((a, b) => b - a);
@@ -646,7 +537,7 @@ function renderGrid(pts, c) {
   const [X, Y] = c.axes;
   let html = `<div style="display:inline-block"><div class="grid" style="grid-template-columns: 56px repeat(${xset.length}, ${size}px)">`;
   yset.forEach((y, i) => {
-    html += `<span class="tick" style="justify-self:end;padding-right:6px">${i % Math.ceil(16 / (size + 2)) === 0 ? (+y).toFixed(2) : ""}</span>`;
+    html += `<span class="tick" style="justify-self:end;padding-right:6px">${i % Math.ceil(16 / (size + 2)) === 0 ? tick(y) : ""}</span>`;
     for (const x of xset) {
       const p = byKey.get(`${x}|${y}`);
       if (!p) { html += `<span></span>`; continue; }
@@ -668,7 +559,7 @@ function renderGrid(pts, c) {
       }
     }
   });
-  html += `<span></span>` + xset.map((x, i) => `<span class="tick">${i % every === 0 ? (+x).toFixed(2) : ""}</span>`).join("");
+  html += `<span></span>` + xset.map((x, i) => `<span class="tick">${i % every === 0 ? tick(x) : ""}</span>`).join("");
   html += `</div><div style="display:flex;justify-content:space-between;margin-top:4px;padding-left:20px"><span class="axislabel">rows: ${esc(axisLabel(model, Y))}</span>` +
     `<span class="axislabel">columns: ${esc(axisLabel(model, X))}</span></div></div>`;
   g.innerHTML = html;
@@ -703,7 +594,8 @@ function stepText(pr) {
   const parts = [];
   if (pr.phase === "ITE" || pr.phase === "observables") {
     if (pr.phase === "observables") parts.push("observables" + (pr.iteration ? ` (ITE ended after iteration ${pr.iteration})` : ""));
-    else if (pr.iteration) parts.push(`iteration ${pr.iteration} (cap ${pr.cap})`, pr.step === "Iteration start" ? "starting" : pr.step);
+    else if (pr.iteration) parts.push(`${pr.stage ? pr.stage.toLowerCase() + " " : ""}iteration ${pr.iteration} (cap ${pr.cap})`, pr.step === "Iteration start" ? "starting" : pr.step);
+    else if (pr.stage) parts.push(`${pr.stage.toLowerCase()} starting`);
     else parts.push("ITE starting (loading packages, building the evolution operator)");
   } else parts.push(pr.phase);
   const since = pr.phase === "ITE" && pr.step_since ? pr.step_since : pr.phase_since;
@@ -758,7 +650,7 @@ function kv(p) {
     if (memText(p.obs_job)) parts.push(`max RAM ${memText(p.obs_job)}`);
     if (parts.length) rows.push(["Observables job", `${p.obs_job.id} · ${parts.join(" · ")}`]);
   }
-  rows.push(["Observables", OBS_LABEL[p.obs] + (p.n_edge !== null && p.n_edge !== undefined && p.obs === "done" ? ` (N_EDGE ${p.n_edge})` : "")]);
+  rows.push(["Observables", OBS_LABEL[p.obs]]);
   if (p.where && p.where.length) rows.push(["Stored on", p.where.join(" and ")]);
   if (p.mtime) rows.push(["Computed", new Date(p.mtime * 1000).toLocaleString()]);
   return rows;
@@ -844,7 +736,7 @@ function renderJobs(jobs) {
       job.wall ? `<span class="${job.stalled ? "warn" : ""}">${job.cores_used.toFixed(2)} / ${job.cpus ?? "?"}</span>` : "",
       job.mem_frac !== undefined ? `<span class="${job.mem_frac >= 0.9 ? "warn" : ""}">${Math.round(100 * job.mem_frac)} %</span>` +
         `<br><span class="muted">${gb(job.mem_peak)} / ${gb(job.mem_req)}</span>` : "",
-      esc(j.phase === "ITE" && j.iteration ? `${j.iteration} (cap ${j.cap})` : ""),
+      esc(j.phase === "ITE" && j.iteration ? `${j.stage ? j.stage + " " : ""}${j.iteration} (cap ${j.cap})` : j.phase === "ITE" && j.stage ? j.stage : ""),
       esc(j.phase === "ITE" ? (j.iteration ? (j.step === "Iteration start" ? "starting" : j.step) : "starting") : j.phase) +
         (j.error ? `<br><span class="warn">${esc(j.error)}</span>` : ""),
       since ? `${esc(since)} <span class="muted">(${dur(inStep)})</span>` : "",
@@ -876,28 +768,23 @@ $("recomputePoint").onclick = () => {
 // ---- actions
 function params(action, extra = {}) {
   const c = current(), f = c.f, M = MODELS[model], { xs, ys } = plannedGrid(f);
-  const p = { model, tag: c.tag, L: String(c.L), N_EDGE: f.N_EDGE };
+  const p = { model, tag: c.tag };
   for (const k of M.params) p[k] = f[k];
-  if (model === "BHU1") Object.assign(p, { XAXIS: f.XAXIS, YAXIS: f.YAXIS, OBS: f.OBS });
   const res = { MEM: f.MEM, REQUIREMENTS: f.REQUIREMENTS, NICE: f.NICE ? "TRUE" : "FALSE" };
   if (action === "submit" || action === "preview")
     Object.assign(p, res, { [M.grid[0]]: xs.join(" "), [M.grid[1]]: ys.join(" "), MAXITER: f.MAXITER, CONVTOL: f.CONVTOL,
-      CROSS_WIDTH: f.CROSS_WIDTH, N_SAMPLES: f.N_SAMPLES, PPN: f.PPN, FORCE: f.FORCE ? "1" : "0" });
+      N_SAMPLES: f.N_SAMPLES, PPN: f.PPN, FORCE: f.FORCE ? "1" : "0" });
   if (action === "recompute_point")
-    Object.assign(p, res, { MAXITER: f.MAXITER, CONVTOL: f.CONVTOL, CROSS_WIDTH: f.CROSS_WIDTH, N_SAMPLES: f.N_SAMPLES, PPN: f.PPN });
+    Object.assign(p, res, { MAXITER: f.MAXITER, CONVTOL: f.CONVTOL, N_SAMPLES: f.N_SAMPLES, PPN: f.PPN });
   if (action === "recompute_obs") Object.assign(p, res, { N_SAMPLES: f.N_SAMPLES, PPN: f.OBS_PPN, CHUNK: f.OBS_CHUNK });
-  if (action === "plot" && model === "BHCorr") Object.assign(p, { KAPPA_TOL: f.KAPPA_TOL, SBSTD_TOL: f.SBSTD_TOL, A2_TOL: f.A2_TOL });
-  if (action === "plot" && model === "BHU1") {
-    const key = $("colorSel").value, o = M.observables.find(x => x[0] === key);
-    Object.assign(p, { OBS_COL: key, LOG: o && o[3] ? "1" : "0", XMIN: f.PXMIN, XMAX: f.PXMAX, YMIN: f.PYMIN, YMAX: f.PYMAX });
-  }
+  if (action === "plot") Object.assign(p, { LMIN: f.LMIN });
   return Object.assign(p, extra);
 }
 const TITLES = { submit: "Submit sweep", recompute_point: "Recompute point", preview: "Preview (dry run)", remove_held: "Remove held jobs", recompute_obs: "Recompute observables",
   plot: "Plot (on the laptop)", gather: "Gather data", remove_all: "Remove all jobs" };
 async function runAction(action, extra = {}) {
   const c = current();
-  if (action === "remove_all" && !confirm(`Remove every queued, running and held job of\n${c.tag}, L = ${c.L}?`)) return;
+  if (action === "remove_all" && !confirm(`Remove every queued, running and held job of\n${c.tag}?`)) return;
   if (action === "submit" && $("FORCE").checked && !confirm("FORCE is on: every point is resubmitted, also the finished ones. Continue?")) return;
   saveForm();
   try {
@@ -943,19 +830,10 @@ function resetSweepView() {
 function onParamsChanged() { applyModel(); saveForm(); renderSweepSel(); render(); clearTimeout(onParamsChanged.t); onParamsChanged.t = setTimeout(() => refresh(false), 600); }
 FIELDS.concat(CHECKS).forEach(k => $(k).addEventListener("change", onParamsChanged));
 $("colorSel").onchange = () => { store.set(`color:${model}`, $("colorSel").value); render(); };
-function switchModel(m, overrides = {}) {
-  saveForm();
-  model = m;
-  setForm(Object.assign(form(), store.get(`form:${m}`, {}), overrides));
-  status = null; resetSweepView();
-  onParamsChanged();
-}
-$("modelSel").onchange = () => switchModel($("modelSel").value);
 $("sweepSel").onchange = () => {
-  const [m, tag, L] = $("sweepSel").value.split("|");
-  const saved = store.get(`sweep:${m}:${tag}:L${L}`, null);
-  if (m !== model) { saveForm(); model = m; }
-  setForm(Object.assign(form(), store.get(`form:${m}`, {}), saved || {}, parseTag(m, tag) || {}, { L }));
+  const [m, tag] = $("sweepSel").value.split("|");
+  if (m !== model) return;
+  setForm(Object.assign(form(), store.get(`form:${m}`, {}), store.get(`sweep:${m}:${tag}`, null) || {}, parseTag(m, tag) || {}));
   status = null; resetSweepView();
   onParamsChanged();
 };
@@ -964,13 +842,11 @@ window.addEventListener("resize", () => render());
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(false); });
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => render());
 
-setForm(Object.assign({}, store.get(model === "BHCorr" ? "form" : "__none__", {}), store.get(`form:${model}`, {})));
-{ // ?model=...&tag=...&L=... opens that sweep (bookmarkable; without model: BHCorr, as before)
-  const q = new URLSearchParams(location.search), tag = q.get("tag"), L = q.get("L"), m = q.get("model") || (tag ? "BHCorr" : null);
-  if (m && MODELS[m] && tag && L && parseTag(m, tag)) {
-    model = m;
-    setForm(Object.assign(form(), store.get(`form:${m}`, {}), store.get(`sweep:${m}:${tag}:L${L}`, {}), parseTag(m, tag), { L }));
-  }
+setForm(Object.assign({}, store.get(`form:${model}`, {})));
+{ // ?tag=... opens that sweep (bookmarkable)
+  const tag = new URLSearchParams(location.search).get("tag");
+  if (tag && parseTag(model, tag))
+    setForm(Object.assign(form(), store.get(`sweep:${model}:${tag}`, {}), parseTag(model, tag)));
 }
 applyModel();
 setTheme(store.get("theme", "auto"));

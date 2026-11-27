@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dashboard for the Bose-Hubbard sweeps on an HTCondor pool.
+"""Dashboard for the random golden chain sweeps on an HTCondor pool.
 
 Runs on the laptop and talks to the condor access point over one persistent ssh connection:
 
@@ -9,18 +9,17 @@ The connection settings (host, port, login, repo folder on the access point) are
 hpc/condor/condor.local.env (gitignored; asked for and written on the first start; template:
 hpc/condor/condor.local.env.example). Command-line flags override them.
 
-Models (MODELS below): BHCorr, the correlated Bose-Hubbard chain without symmetry on a t × μ grid
-(hpc/condor/sweep_BHCorr.sh), and BHU1, the same chain with U(1)-symmetric tensors at fixed filling, swept over any two
-of t, U, Δ, Ω, r (hpc/condor/sweep_BHU1.sh), and BHRand, the random-hopping chain (hoppings {t, t/3} with probability
-1/2 each) swept over μ only: a preset of BHCorr (Δ = 0, Ω = 1/2, r = 0, one mean hopping t̄ = 2t/3) with its own plot of
-ρ, κ and K against μ. The page picks the model, and colours the grid by job state or by an observable.
+Model (MODELS below): RGC, the random golden chain with couplings J ∈ {1, a} (probability 1/2 each), ground states by
+the hybrid ITE (explicit warm-up, then implicit steps; hpc/RandomGoldenChain_HybridITE.jl), swept over the length L and
+a (hpc/condor/sweep_RGC.sh). A sweep is a tag (the fixed settings); its grid has L as x axis and a as y axis. The page
+colours the grid by job state or by an observable.
 
 Workflow: every condor job runs the ITE and the observables of one point. *Gather*
 copies finished results to this repo's data/ folder and then deletes them (and their logs) on the access point, so
 nothing piles up there. The laptop is the archive: the grid shows the laptop's and the access point's results together,
 *Submit* decides which points still need a run from both, *Recompute observables* uploads only the needed states and
 runs observables-only jobs (a changed observables script is detected through its git hash), and *Plot* runs the
-phase-diagram script locally on the laptop's data.
+entanglement-scaling script locally on the laptop's data.
 
 Options: --host, --port, --user, --remote-dir (override condor.local.env), --julia (Julia command on the access point,
 default juliaup with the Manifest's version), --local-julia (Julia on the laptop, default "julia"), --http-port (8765),
@@ -46,7 +45,7 @@ from urllib.parse import parse_qs, urlparse
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 CONFIG = os.path.join(REPO, "hpc", "condor", "condor.local.env")
-JOB_ATTRS = ("ClusterId,ProcId,JobStatus,BHC_model,BHC_stage,BHC_tag,BHC_L,BHC_t,BHC_mu,BHC_x,BHC_y,BHC_points,RemoteHost,LastRemoteHost,"
+JOB_ATTRS = ("ClusterId,ProcId,JobStatus,BHC_model,BHC_stage,BHC_tag,BHC_x,BHC_y,BHC_points,RemoteHost,LastRemoteHost,"
              "HoldReason,EnteredCurrentStatus,QDate,CompletionDate,ExitCode,RemoveReason,"
              "RemoteUserCpu,RemoteSysCpu,JobCurrentStartDate,RequestCpus,RequestMemory,ResidentSetSize,ResidentSetSize_RAW,"
              "RemoteWallClockTime,NumJobStarts")
@@ -55,93 +54,41 @@ STALL_CPU = 0.05
 GATHER_MIN_AGE = 2  # minutes: younger result files may still be written by condor
 
 RE_TAG = re.compile(r"^[A-Za-z0-9._+-]+$")
-RE_POINT = re.compile(r"^-?\d+\.\d{4}$")
-RE_AXIS = r"^(t|U|Delta|Omega|r)$"
+RE_POINT = re.compile(r"^-?\d+(\.\d{4})?$")   # a point value as in the file names: L an integer, a %.4f
 NUM = r"^[0-9.eE+-]+$"
-RE_COL = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")   # an observables CSV column
 # Environment variables the actions may pass to the condor scripts, with the allowed values
 PARAMS = {
-    "T": NUM, "U": NUM, "R": NUM, "DELTA": NUM, "OMEGA": NUM, "FILLING": r"^\d+$", "NMAX": r"^\d+$", "DTAU": NUM,
-    "MAXD": r"^\d+$", "XAXIS": RE_AXIS, "YAXIS": RE_AXIS, "OBS": r"^[A-Za-z_,]*$",
-    "MAXITER": r"^\d+$", "CONVTOL": NUM, "CROSS_WIDTH": r"^\d+$", "PPN": r"^\d+$", "OBS_THREADS": r"^\d+$",
+    "TAU_WARM": NUM, "DTAU_WARM": NUM, "D_WARM": r"^\d+$", "DTAU": NUM, "MAXD": r"^\d+$",
+    "MAXITER": r"^\d+$", "CONVTOL": NUM, "PPN": r"^\d+$", "OBS_THREADS": r"^\d+$",
     "MEM": r"^\d+(\.\d+)? ?[KMGT]?B?$", "DISK": r"^\d+(\.\d+)? ?[KMGT]?B?$",
     "REQUIREMENTS": r"^[A-Za-z0-9_ .<>=!&|()\"']*$", "NICE": r"^(TRUE|FALSE)$",
-    "N_SAMPLES": r"^\d+$", "N_EDGE": r"^\d+$", "OBS_COL": RE_COL, "LOG": r"^[01]$", "XMIN": NUM, "XMAX": NUM,
-    "YMIN": NUM, "YMAX": NUM, "KAPPA_TOL": NUM, "SBSTD_TOL": NUM, "A2_TOL": NUM,
+    "N_SAMPLES": r"^\d+$", "LMIN": r"^\d+$",
     "POINTS": r"^[0-9.\- ,]*$", "SEED": r"^\d+$", "DRYRUN": r"^[01]$", "RESUME": r"^[01]$", "CHUNK": r"^[1-9]\d*$",
 }
-# The models the dashboard drives. A sweep is (model, tag, L); its points are (x, y), the values of its two axes as in
-# the file names (%.4f): data/<dir>/<tag>/L<L>/<X><x>/<Y><y>.jld2 (and _obs.csv), X and Y the axis names.
-#   BHCorr  hpc/BoseHubbardCorrelated_NormalizedITE.jl: no symmetry, axes t and mu fixed, the tag set by the fixed
-#           parameters (built in the page and by the Julia script)
-#   BHU1    hpc/BoseHubbardU1_NormalizedITE.jl: U(1) tensors at fixed filling, any two of t, U, Delta, Omega, r as
-#           axes; the tag "<X>-<Y>_<fixed parameters>" is built here (bhu1_tag) and passed to the scripts as TAG
-#   BHRand  a preset of BHCorr (below MODELS): the same scripts, files and jobs with Δ = 0, Ω = 1/2, r = 0, i.e. random
-#           hopping {1.5 t̄, 0.5 t̄} = {t, t/3}, one t̄ column swept over μ, and its own plot (ρ, κ, K against μ). Sweeps
-#           and jobs of the shared folder are assigned to BHCorr or BHRand by their tag (sweep_model)
+# The models the dashboard drives. A sweep is (model, tag); its points are (x, y), the values of its two axes as in
+# the file names: data/<dir>/<tag>/<X><x>/<Y><y>.jld2 (and _obs.csv), X and Y the axis names.
+#   RGC  hpc/RandomGoldenChain_HybridITE.jl: x = L (an integer), y = a (%.4f); the tag "L-a_<fixed settings>" is built
+#        here (rgc_tag) and in the page, and passed to the scripts as TAG
 _RES = ["PPN", "MEM", "REQUIREMENTS", "NICE", "POINTS"]
 MODELS = {
-    "BHCorr": {
-        "dir": "BoseHubbardCorrelated_NormalizedITE",
-        "obs_script": "hpc/observables_BoseHubbardCorrelated_NormalizedITE.jl",
-        "plot_script": "hpc/plot_BoseHubbardCorrelated_NormalizedITE.jl",
-        "scripts": {"submit": "hpc/condor/sweep_BHCorr.sh", "recompute_obs": "hpc/condor/obs_BHCorr.sh"},
-        "attrs": ("BHC_t", "BHC_mu"),                   # job attributes with the point values
-        "select": "",                                   # extra ClassAd constraint for its jobs
-        "prefix": {"ite": "BHC_L{L}", "obs": "BHC_obs_L{L}"},
-        "grid": ("TS", "MUS"),                          # the page's value lists of the two axes
-        "status_args": "",                              # arguments of hpc/condor/sweep_status.jl
-        "obs_marker": "t = {x}, μ = {y}",               # point marker in the observables log
-        "model_params": ["U", "R", "DELTA", "OMEGA", "NMAX", "DTAU", "MAXD"],
-        "extra": {"submit": [], "recompute_obs": []},
-        "plot_params": ["KAPPA_TOL", "SBSTD_TOL", "A2_TOL"],
-    },
-    "BHU1": {
-        "dir": "BoseHubbardU1_NormalizedITE",
-        "obs_script": "hpc/observables_BoseHubbardU1_NormalizedITE.jl",
-        "plot_script": "hpc/plot_BoseHubbardU1_NormalizedITE.jl",   # PNG of one observable over a window
-        "scripts": {"submit": "hpc/condor/sweep_BHU1.sh", "recompute_obs": "hpc/condor/obs_BHU1.sh"},
-        "attrs": ("BHC_x", "BHC_y"),
-        "select": ' && BHC_model =?= "BHU1"',
-        "prefix": {"ite": "BHU1_L{L}", "obs": "BHU1_obs_L{L}"},
-        "grid": ("XS", "YS"),
-        "status_args": "--model BHU1 ",
-        "obs_marker": "{X} = {x}, {Y} = {y}",
-        "model_params": ["T", "U", "DELTA", "OMEGA", "R", "FILLING", "NMAX", "DTAU", "MAXD"],
-        "extra": {"submit": ["XAXIS", "YAXIS", "OBS", "SEED"], "recompute_obs": ["XAXIS", "YAXIS", "OBS"], "plot": ["XAXIS", "YAXIS"]},
-        "plot_params": ["OBS_COL", "LOG", "XMIN", "XMAX", "YMIN", "YMAX"],
+    "RGC": {
+        "dir": "RandomGoldenChain_HybridITE",
+        "obs_script": "hpc/observables_RandomGoldenChain_HybridITE.jl",
+        "plot_script": "hpc/plot_RandomGoldenChain_HybridITE.jl",     # S̄(L/2) and its local slope against L
+        "scripts": {"submit": "hpc/condor/sweep_RGC.sh", "recompute_obs": "hpc/condor/obs_RGC.sh"},
+        "axes": ("L", "a"),
+        "attrs": ("BHC_x", "BHC_y"),                    # job attributes with the point values
+        "select": ' && BHC_model =?= "RGC"',            # extra ClassAd constraint for its jobs
+        "prefix": {"ite": "RGC", "obs": "RGC_obs"},     # log file prefixes (JOBNAME of the scripts)
+        "grid": ("LS", "AS"),                           # the page's value lists of the two axes
+        "obs_marker": "L = {x}, a = {y}",               # point marker in the observables log
+        "model_params": ["TAU_WARM", "DTAU_WARM", "D_WARM", "DTAU", "MAXD"],
+        "extra": {"submit": ["SEED"]},
+        "plot_params": ["LMIN"],
     },
 }
-MODELS["BHRand"] = {
-    **MODELS["BHCorr"],
-    "plot_script": "hpc/plot_BoseHubbardRandomHopping_NormalizedITE.jl",   # ρ, κ and K against μ
-    "plot_params": [],
-    "plot_suffix": "_mu",                           # PNG next to (not over) BHCorr's phase diagram of the same tag
-    "preset": {"R": 0.0, "DELTA": 0.0, "OMEGA": 0.5},
-}
-BHU1_AXES = {"t": "T", "U": "U", "Delta": "DELTA", "Omega": "OMEGA", "r": "R"}   # axis name => parameter
-RE_BHCORR_TAG = re.compile(r"^U(.+)_r(.+)_Delta(.+)_Omega(.+)_nmax\d+_dtau.+_D\d+$")
-
-
-def is_preset_tag(tag, preset):
-    """Whether a BHCorr tag (U<U>_r<r>_Delta<Δ>_Omega<Ω>_…) has the preset's r, Δ and Ω (compared as numbers)."""
-    m = RE_BHCORR_TAG.match(tag)
-    if not m:
-        return False
-    try:
-        r, delta, omega = (float(v) for v in m.group(2, 3, 4))
-    except ValueError:
-        return False
-    return (r, delta, omega) == (preset["R"], preset["DELTA"], preset["OMEGA"])
-
-
-def sweep_model(name, tag):
-    """The model a sweep of the model `name`'s folder belongs to: BHCorr tags with BHRand's preset are BHRand sweeps."""
-    if name == "BHCorr" and is_preset_tag(tag, MODELS["BHRand"]["preset"]):
-        return "BHRand"
-    return name
-COMMON = {"submit": ["MAXITER", "CONVTOL", "CROSS_WIDTH", "N_SAMPLES", "N_EDGE", "OBS_THREADS", "DISK", "DRYRUN", "RESUME"] + _RES,
-          "recompute_obs": ["N_SAMPLES", "N_EDGE", "CHUNK"] + _RES, "plot": []}
+COMMON = {"submit": ["MAXITER", "CONVTOL", "N_SAMPLES", "OBS_THREADS", "DISK", "DRYRUN", "RESUME"] + _RES,
+          "recompute_obs": ["N_SAMPLES", "CHUNK"] + _RES, "plot": []}
 
 
 def model_of(name):
@@ -155,31 +102,27 @@ def script_params(model, action):
     return m["model_params"] + m["extra"].get(action, []) + COMMON[action] + (m["plot_params"] if action == "plot" else [])
 
 
-def bhu1_tag(values):
-    """Tag of a BHU1 sweep: "<X>-<Y>_" and the fixed parameters (the two swept ones left out), values verbatim, e.g.
-    t-Delta_U1.0_Omega0.0_r0.0_f1_nmax4_dtau0.05_D32. The page builds the same string (tagOf) to name the sweep."""
-    X, Y = values["XAXIS"], values["YAXIS"]
-    if X == Y:
-        raise ValueError("the two sweep axes must differ")
-    fixed = [f"{a}{values[BHU1_AXES[a]]}" for a in ("t", "U", "Delta", "Omega", "r") if a not in (X, Y)]
-    return "_".join([f"{X}-{Y}", *fixed, f"f{values['FILLING']}", f"nmax{values['NMAX']}", f"dtau{values['DTAU']}",
-                     f"D{values['MAXD']}"])
+def rgc_tag(values):
+    """Tag of an RGC sweep: "L-a_" and the fixed settings, values verbatim, e.g. L-a_tw5.0_dtw0.05_Dw8_dt1.0_D16. The
+    page builds the same string (tagOf) to name the sweep."""
+    return (f"L-a_tw{values['TAU_WARM']}_dtw{values['DTAU_WARM']}_Dw{values['D_WARM']}_dt{values['DTAU']}"
+            f"_D{values['MAXD']}")
 
 
-def axes_of(model, tag):
+def axes_of(model, tag=None):
     """Names of the two axes of a sweep."""
-    if model in ("BHCorr", "BHRand"):
-        return "t", "mu"
-    m = re.match(r"^([A-Za-z]+)-([A-Za-z]+)_", tag)
-    if not m:
-        raise ValueError(f"tag {tag!r} does not start with <X>-<Y>_")
-    return m.group(1), m.group(2)
+    return MODELS[model]["axes"]
 
 
-def point_file(model, tag, L, x, y, suffix=".jld2"):
+def point_value(v, axis):
+    """A grid value as in the file names: L an integer, the other axis %.4f."""
+    return str(int(round(float(v)))) if axis == 0 else f"{float(v):.4f}"
+
+
+def point_file(model, tag, x, y, suffix=".jld2"):
     """Relative path of a point's state (suffix .jld2) or observables (_obs.csv) file."""
-    X, Y = axes_of(model, tag)
-    return f"data/{MODELS[model]['dir']}/{tag}/L{L}/{X}{x}/{Y}{y}{suffix}"
+    X, Y = axes_of(model)
+    return f"data/{MODELS[model]['dir']}/{tag}/{X}{x}/{Y}{y}{suffix}"
 
 
 # ---- configuration (kept out of the repo)
@@ -330,15 +273,16 @@ RE_MARK = re.compile(r"^== (\d\d:\d\d:\d\d) (?:setup: (.*)|julia (\S+).*)$")    
 RE_INFO = re.compile(r"^\[ Info: (?:(\d\d:\d\d:\d\d) )?(.*?)\s*$")               # ITE log lines (time stamp optional)
 RE_ITER = re.compile(r"^Iteration (\d+), cap = (\d+)")
 RE_DE = re.compile(r"^Convergence error: \(E, dE\) = \(([^,]+), ([^)]+)\)")
-ITE_STEPS = ("Partition function", "Normalization filter", "Compress", "Convergence error", "Finalize")
+ITE_STEPS = ("Partition function", "Normalization filter", "Compress", "Linear solve", "Convergence error", "Finalize")
+RE_STAGE = re.compile(r"^(Warm-up|Implicit):")   # stage markers of the hybrid ITE job (warm-up, then implicit steps)
 
 
 def parse_progress(out, err):
     """Phase of a job from its stdout (run_julia.sh markers) and its ITE step from its stderr (log lines).
     Jobs started before the markers existed: "Julia x (juliaup)" without a later julia marker means Pkg.instantiate."""
     out, err = ANSI.sub("", out or ""), ANSI.sub("", err or "")
-    res = {"phase": "starting", "phase_since": None, "script": None, "iteration": None, "cap": None, "step": None,
-           "step_since": None, "E": None, "dE": None, "error": None}
+    res = {"phase": "starting", "phase_since": None, "script": None, "stage": None, "iteration": None, "cap": None,
+           "step": None, "step_since": None, "E": None, "dE": None, "error": None}
     for line in out.splitlines():
         m = RE_MARK.match(line)
         if m:
@@ -359,6 +303,10 @@ def parse_progress(out, err):
         if not m:
             continue
         stamp, msg = m[1], m[2]
+        st = RE_STAGE.match(msg)
+        if st:
+            res.update(stage=st[1], iteration=None, cap=None, step=None, step_since=stamp)
+            continue
         it = RE_ITER.match(msg)
         if it:
             res.update(iteration=int(it[1]), cap=int(it[2]), step="Iteration start", step_since=stamp)
@@ -374,18 +322,13 @@ def parse_progress(out, err):
             except ValueError:
                 pass
     if res["phase"] != "ITE" and res["phase"] != "observables":
-        res.update(iteration=None, cap=None, step=None, step_since=None)
+        res.update(stage=None, iteration=None, cap=None, step=None, step_since=None)
     tail = [x for x in err.splitlines() if x.strip()][-12:]
     res["tail"] = "\n".join(tail)
     return res
 
 
-def status_key(p):
-    """(x, y) of a point of sweep_status.jl (older versions on the access point write t and mu)."""
-    return (p["x"], p["y"]) if "x" in p else (p["t"], p["mu"])
-
-
-def merge(remote, local, queue, history, obs_version="", n_edge=None, attrs=("BHC_t", "BHC_mu")):
+def merge(remote, local, queue, history, obs_version="", attrs=("BHC_x", "BHC_y")):
     """One record per point (x, y) from the access point's files (remote), the laptop's files (local), the queue and
     the history (jobs matched through the point attributes attrs). A state on the access point is newer than the
     laptop's copy (it is gathered later)."""
@@ -396,7 +339,7 @@ def merge(remote, local, queue, history, obs_version="", n_edge=None, attrs=("BH
 
     for where, st in (("remote", remote), ("local", local)):
         for p in st.get("points", []):
-            entry(status_key(p))[where] = p
+            entry((p["x"], p["y"]))[where] = p
     for x, y in remote.get("planned", []):
         entry((x, y))
     active = {"ite": {}, "obs": {}}
@@ -435,7 +378,7 @@ def merge(remote, local, queue, history, obs_version="", n_edge=None, attrs=("BH
         where = [w for w, x in (("laptop", l), ("access point", r)) if x.get("state") or x.get("obs")]
         rec = {"x": p["x"], "y": p["y"], "eps": f.get("eps"), "nsteps": f.get("nsteps"), "maxiter": f.get("maxiter"), "resumed_from": f.get("resumed_from"), "seed": f.get("seed"),
                "convtol": f.get("convtol"), "mtime": f.get("mtime"), "has_state": bool(f.get("state")),
-               "n_edge": o.get("n_edge"), "obs_version": o.get("obs_version"), "where": where,
+               "obs_version": o.get("obs_version"), "where": where,
                "on_remote": bool(r.get("state") or r.get("obs")), "reason": None, "job": None, "obs_job": None,
                "values": o.get("values") or {}}
         j = active["ite"].get(key)
@@ -459,8 +402,7 @@ def merge(remote, local, queue, history, obs_version="", n_edge=None, attrs=("BH
         if oj is not None:
             rec["obs"], rec["obs_job"] = QUEUE_STATE.get(oj.get("JobStatus"), "idle"), job_info(oj)
         elif o.get("obs"):
-            stale = (obs_version and o.get("obs_version") != obs_version) or \
-                    (n_edge is not None and o.get("n_edge") != n_edge)
+            stale = bool(obs_version) and o.get("obs_version") != obs_version
             rec["obs"] = "outdated" if stale else "done"
             if key in last["obs"] and last["obs"][key][1].get("JobStatus") == 4:
                 rec["obs_job"] = job_info(last["obs"][key][1])
@@ -473,9 +415,9 @@ def merge(remote, local, queue, history, obs_version="", n_edge=None, attrs=("BH
     return out
 
 
-def job_points(j, attrs=("BHC_t", "BHC_mu")):
+def job_points(j, attrs=("BHC_x", "BHC_y")):
     """The points (x, y) of a job: BHC_points "x1_y1,x2_y2,..." (observables jobs of several points), else the point
-    attributes attrs (BHC_t and BHC_mu, or BHC_x and BHC_y)."""
+    attributes attrs."""
     pts = j.get("BHC_points")
     if isinstance(pts, str) and pts:
         return [tuple(x.split("_", 1)) for x in pts.split(",") if "_" in x]
@@ -483,7 +425,7 @@ def job_points(j, attrs=("BHC_t", "BHC_mu")):
     return [] if None in key else [key]
 
 
-def point_constraint(x, y, attrs=("BHC_t", "BHC_mu")):
+def point_constraint(x, y, attrs=("BHC_x", "BHC_y")):
     """ClassAd constraint matching the jobs of the point (x, y), single-point or with BHC_points."""
     a, b = attrs
     return f'(({a} =?= "{x}" && {b} =?= "{y}") || stringListMember("{x}_{y}", BHC_points) =?= true)'
@@ -574,55 +516,52 @@ class Dashboard:
     # ---- queries
 
     @staticmethod
-    def check_sweep(model, tag, L):
+    def check_sweep(model, tag):
         model_of(model)
         if not RE_TAG.match(tag):
             raise ValueError("bad tag")
-        axes_of(model, tag)
-        return int(L)
 
-    def condor_constraint(self, model, tag, L):
-        return f'BHC_tag =?= "{tag}" && BHC_L =?= {int(L)}' + MODELS[model]["select"]
+    def condor_constraint(self, model, tag):
+        return f'BHC_tag =?= "{tag}"' + MODELS[model]["select"]
 
     def obs_version(self, model):
         p = subprocess.run(["git", "-C", REPO, "hash-object", MODELS[model]["obs_script"]], capture_output=True, text=True)
         return p.stdout.strip() if p.returncode == 0 else ""
 
-    def local_scan(self, model, tag, L):
+    def local_scan(self, model, tag):
         """sweep_status.jl on the laptop's data (cached until the folder changes)."""
-        folder = os.path.join(self.args.gather_dest, "data", MODELS[model]["dir"], tag, f"L{L}")
+        folder = os.path.join(self.args.gather_dest, "data", MODELS[model]["dir"], tag)
         sig = [0, 0.0]
         for root, _, files in os.walk(folder):
             for name in files:
                 sig[0] += 1
                 sig[1] = max(sig[1], os.path.getmtime(os.path.join(root, name)))
         sig = tuple(sig)
-        hit = self.local_cache.get((model, tag, L))
+        hit = self.local_cache.get((model, tag))
         if hit and hit[0] == sig:
             return hit[1]
         if sig[0] == 0:
             res = {"points": [], "planned": []}
         else:
             p = subprocess.run([*self.local_julia, f"--project={REPO}", "--startup-file=no",
-                                os.path.join(REPO, "hpc", "condor", "sweep_status.jl"),
-                                *shlex.split(MODELS[model]["status_args"]), tag, str(L)],
+                                os.path.join(REPO, "hpc", "condor", "sweep_status.jl"), tag],
                                cwd=self.args.gather_dest, capture_output=True, text=True, timeout=600)
             res = parse_json_section(p.stdout, None)
             if res is None:
                 raise RuntimeError("reading the laptop's data failed: " + (p.stderr.strip().splitlines() or ["?"])[-1])
-        self.local_cache[(model, tag, L)] = (sig, res)
+        self.local_cache[(model, tag)] = (sig, res)
         return res
 
-    def status(self, model, tag, L, n_edge=None, fresh=False):
-        L = self.check_sweep(model, tag, L)
+    def status(self, model, tag, fresh=False):
+        self.check_sweep(model, tag)
         m = MODELS[model]
-        key = (model, tag, L, n_edge)
+        key = (model, tag)
         with self.lock:
             hit = self.cache.get(key)
             if hit and not fresh and time.time() - hit[0] < 10:
                 return hit[1]
-        c = shlex.quote(self.condor_constraint(model, tag, L))
-        cmd = (f"echo @@STATUS; {self.remote.julia} --project=. --startup-file=no hpc/condor/sweep_status.jl {m['status_args']}{tag} {L} 2>/dev/null; "
+        c = shlex.quote(self.condor_constraint(model, tag))
+        cmd = (f"echo @@STATUS; {self.remote.julia} --project=. --startup-file=no hpc/condor/sweep_status.jl {tag} 2>/dev/null; "
                f"echo @@QUEUE; command -v condor_q >/dev/null && condor_q \"$USER\" -constraint {c} -json -attributes {JOB_ATTRS} 2>/dev/null; "
                f"echo @@HISTORY; command -v condor_history >/dev/null && condor_history \"$USER\" -constraint {c} -json -attributes {JOB_ATTRS} -limit 3000 2>/dev/null; "
                f"echo @@END")
@@ -633,14 +572,14 @@ class Dashboard:
         remote = parse_json_section(s.get("STATUS", ""), {"points": [], "planned": []})
         queue = parse_json_section(s.get("QUEUE", ""), [])
         history = parse_json_section(s.get("HISTORY", ""), [])
-        local = self.local_scan(model, tag, L)
-        points = merge(remote, local, queue, history, self.obs_version(model), n_edge, m["attrs"])
+        local = self.local_scan(model, tag)
+        points = merge(remote, local, queue, history, self.obs_version(model), m["attrs"])
         counts, obs_counts = {}, {}
         for p in points:
             counts[p["state"]] = counts.get(p["state"], 0) + 1
             obs_counts[p["obs"]] = obs_counts.get(p["obs"], 0) + 1
-        plots = self.plot_mtimes(model, tag, L)
-        res = {"model": model, "tag": tag, "L": L, "axes": list(axes_of(model, tag)), "points": points, "counts": counts,
+        f = self.plot_file(model, tag)
+        res = {"model": model, "tag": tag, "axes": list(axes_of(model)), "points": points, "counts": counts,
                "obs_counts": obs_counts,
                "clusters": sorted({j.get("ClusterId") for j in queue if j.get("ClusterId") is not None}),
                "queue_size": len(queue), "time": time.time(),
@@ -648,80 +587,59 @@ class Dashboard:
                                 and p["obs"] not in ("idle", "running", "held")),
                "on_laptop": sum(1 for p in points if "laptop" in p["where"]),
                "stalled": sum(1 for p in points if p["state"] == "running" and (p["job"] or {}).get("stalled")),
-               "plot_mtime": plots.get(""), "plot_mtimes": plots}
+               "plot_mtime": os.path.getmtime(f) if os.path.isfile(f) else None}
         with self.lock:
             self.cache[key] = (time.time(), res)
         return res
 
     def sweeps(self):
         """Every sweep of every model: on the access point, on the laptop or in the queue."""
-        lists = "".join(f"echo @@LIST_{name}; {self.remote.julia} --project=. --startup-file=no hpc/condor/sweep_status.jl "
-                        f"{m['status_args']}--list 2>/dev/null; " for name, m in MODELS.items() if "preset" not in m)
-        cmd = (lists + "echo @@QUEUE; command -v condor_q >/dev/null && condor_q \"$USER\" -constraint 'BHC_tag =!= undefined' "
-               "-af BHC_model BHC_tag BHC_L 2>/dev/null; echo @@END")
+        cmd = (f"echo @@LIST; {self.remote.julia} --project=. --startup-file=no hpc/condor/sweep_status.jl --list 2>/dev/null; "
+               "echo @@QUEUE; command -v condor_q >/dev/null && condor_q \"$USER\" -constraint 'BHC_tag =!= undefined' "
+               "-af BHC_model BHC_tag 2>/dev/null; echo @@END")
         rc, out, err = self.remote.run(cmd, timeout=120)
         if rc == 255 and not self.args.local:
             raise ConnectionError(err.strip() or "ssh connection lost")
         s = sections(out)
         found = {}
-        for name, m in MODELS.items():
-            if "preset" in m:
-                continue                              # listed with the model whose folder it shares
-            for x in parse_json_section(s.get(f"LIST_{name}", ""), []):
-                mod = sweep_model(name, x["tag"])
-                found[(mod, x["tag"], x["L"])] = {**x, "model": mod, "n_states": 0, "on_remote": x["n_states"]}
+        for x in parse_json_section(s.get("LIST", ""), []):
+            found[("RGC", x["tag"])] = {**x, "model": "RGC", "n_states": 0, "on_remote": x["n_states"]}
         # the laptop's sweeps (the archive)
-        for model_name, m in MODELS.items():
-            if "preset" in m:
-                continue
+        for name, m in MODELS.items():
+            X, Y = axes_of(name)
             root = os.path.join(self.args.gather_dest, "data", m["dir"])
             for tag in sorted(os.listdir(root)) if os.path.isdir(root) else []:
-                name = sweep_model(model_name, tag)
-                try:
-                    X, Y = axes_of(name, tag)
-                except ValueError:
+                folder = os.path.join(root, tag)
+                if not (os.path.isdir(folder) and RE_TAG.match(tag)):
                     continue
-                for Ldir in os.listdir(os.path.join(root, tag)):
-                    if not re.match(r"^L\d+$", Ldir):
-                        continue
-                    folder = os.path.join(root, tag, Ldir)
-                    states = [f for _, _, fs in os.walk(folder) for f in fs if re.match(rf"^{Y}-?[\d.]+\.jld2$", f)]
-                    x = found.setdefault((name, tag, int(Ldir[1:])), {"model": name, "tag": tag, "L": int(Ldir[1:]),
-                                                                       "on_remote": 0, "n_obs": 0})
-                    x["n_states"] = len(states)
-                    x["axes"] = [X, Y]
-                    x["mtime"] = max(x.get("mtime", 0), os.path.getmtime(folder))
+                states = [f for _, _, fs in os.walk(folder) for f in fs if re.match(rf"^{Y}-?[\d.]+\.jld2$", f)]
+                x = found.setdefault((name, tag), {"model": name, "tag": tag, "on_remote": 0, "n_obs": 0})
+                x["n_states"] = len(states)
+                x["mtime"] = max(x.get("mtime", 0), os.path.getmtime(folder))
         queued = {}
         for parts in (line.split() for line in s.get("QUEUE", "").splitlines()):
-            if len(parts) == 3 and parts[2].isdigit():
-                name = parts[0] if parts[0] in MODELS else "BHCorr"   # jobs without BHC_model are BHCorr jobs
-                name = sweep_model(name, parts[1])
-                k = (name, parts[1], int(parts[2]))
+            if len(parts) == 2 and parts[0] in MODELS:
+                k = (parts[0], parts[1])
                 queued[k] = queued.get(k, 0) + 1
-                if k not in found:
-                    try:
-                        ax = list(axes_of(name, parts[1]))
-                    except ValueError:
-                        continue
-                    found[k] = {"model": name, "tag": parts[1], "L": int(parts[2]), "axes": ax, "n_states": 0,
-                                "on_remote": 0, "n_obs": 0, "mtime": time.time()}
+                found.setdefault(k, {"model": parts[0], "tag": parts[1], "n_states": 0, "on_remote": 0, "n_obs": 0,
+                                     "mtime": time.time()})
         for k, x in found.items():
             x["queued"] = queued.get(k, 0)
             x.setdefault("n_states", 0)
-            x.setdefault("axes", list(axes_of(*k[:2])))
+            x["axes"] = list(axes_of(k[0]))
         return sorted(found.values(), key=lambda x: -x.get("mtime", 0))
 
-    def log(self, model, tag, L, x, y, stage):
-        L = self.check_sweep(model, tag, L)
+    def log(self, model, tag, x, y, stage):
+        self.check_sweep(model, tag)
         if not (RE_POINT.match(x) and RE_POINT.match(y)):
             raise ValueError("bad point")
         m = MODELS[model]
-        X, Y = axes_of(model, tag)
-        d = f"logs/{m['dir']}/{tag}/L{L}/condor" + ("/obs" if stage == "obs" else "")
-        prefix = m["prefix"]["obs" if stage == "obs" else "ite"].format(L=L)
+        X, Y = axes_of(model)
+        d = f"logs/{m['dir']}/{tag}/condor" + ("/obs" if stage == "obs" else "")
+        prefix = m["prefix"]["obs" if stage == "obs" else "ite"]
         marker = m["obs_marker"].format(X=X, Y=Y, x=x, y=y)
         # A running job's files on the access point stay empty until it ends: show its live output instead
-        pc = (f'{self.condor_constraint(model, tag, L)} && BHC_stage =?= "{"obs" if stage == "obs" else "ite"}" && '
+        pc = (f'{self.condor_constraint(model, tag)} && BHC_stage =?= "{"obs" if stage == "obs" else "ite"}" && '
               f'{point_constraint(x, y, m["attrs"])}')
         c = shlex.quote(pc + " && JobStatus == 2")
         cmd = (f"id=$(condor_q \"$USER\" -constraint {c} -format '%d.' ClusterId -format '%d\\n' ProcId 2>/dev/null | head -1); "
@@ -742,13 +660,13 @@ class Dashboard:
         rc, out, err = self.remote.run(cmd, timeout=60)
         return out + err
 
-    def progress(self, model, tag, L, x=None, y=None):
+    def progress(self, model, tag, x=None, y=None):
         """Phase and ITE step of the running jobs of a sweep (or of one point), from their live output."""
-        L = self.check_sweep(model, tag, L)
+        self.check_sweep(model, tag)
         if x is not None and not (RE_POINT.match(x) and RE_POINT.match(y)):
             raise ValueError("bad point")
         m = MODELS[model]
-        c = self.condor_constraint(model, tag, L) + " && JobStatus == 2"
+        c = self.condor_constraint(model, tag) + " && JobStatus == 2"
         if x is not None:
             c += " && " + point_constraint(x, y, m["attrs"])
         a, b = m["attrs"]
@@ -766,30 +684,9 @@ class Dashboard:
                     j["x"], j["y"] = x, y
         return {"time": time.time(), "jobs": jobs}
 
-    def plot_file(self, model, tag, L, obs=None):
-        """The PNG of the plot script: BHCorr's phase diagram, BHU1's heatmap of the observable obs (None without)."""
-        if not MODELS[model]["plot_script"]:
-            return None
-        if model == "BHU1":
-            if not obs or not RE_COL.match(obs):
-                return None
-            return os.path.join(self.args.gather_dest, "plots", f"{MODELS[model]['dir']}_{tag}_L{int(L)}_{obs}.png")
-        suffix = MODELS[model].get("plot_suffix", "")
-        return os.path.join(self.args.gather_dest, "plots", f"{MODELS[model]['dir']}_{tag}_L{int(L)}{suffix}.png")
-
-    def plot_mtimes(self, model, tag, L):
-        """Modification times of the existing PNGs of a sweep: {"": t} for BHCorr, {observable: t} for BHU1."""
-        if model != "BHU1":
-            f = self.plot_file(model, tag, L)
-            return {"": os.path.getmtime(f)} if f and os.path.isfile(f) else {}
-        prefix = f"{MODELS[model]['dir']}_{tag}_L{int(L)}_"
-        folder = os.path.join(self.args.gather_dest, "plots")
-        out = {}
-        for name in (os.listdir(folder) if os.path.isdir(folder) else []):
-            obs = name[len(prefix):-4] if name.startswith(prefix) and name.endswith(".png") else ""
-            if RE_COL.match(obs):
-                out[obs] = os.path.getmtime(os.path.join(folder, name))
-        return out
+    def plot_file(self, model, tag):
+        """The PNG of the plot script of a sweep."""
+        return os.path.join(self.args.gather_dest, "plots", f"{MODELS[model]['dir']}_{tag}.png")
 
     # ---- actions (one at a time, output streamed to the page)
 
@@ -867,46 +764,33 @@ class Dashboard:
     @staticmethod
     def _grid(model, params):
         kx, ky = MODELS[model]["grid"]
-        xs = [f"{float(v):.4f}" for v in str(params.get(kx, "")).split()]
-        ys = [f"{float(v):.4f}" for v in str(params.get(ky, "")).split()]
+        xs = [point_value(v, 0) for v in str(params.get(kx, "")).split()]
+        ys = [point_value(v, 1) for v in str(params.get(ky, "")).split()]
         return [(x, y) for x in xs for y in ys]
 
     def _values(self, model, tag, params, action):
-        """Checked environment of an action's script; for BHU1 also TAG, after checking that the parameters give the
-        selected sweep's tag (the page and bhu1_tag agree)."""
+        """Checked environment of an action's script, with TAG, after checking that the parameters give the selected
+        sweep's tag (the page and rgc_tag agree)."""
         values = self._check(params, script_params(model, action))
-        if model == "BHU1":
-            for k in ("XAXIS", "YAXIS", "FILLING", "NMAX", "DTAU", "MAXD"):
-                if k not in values:
-                    raise ValueError(f"{k} is not set")
-            fixed = {k: values.get(k, "") for k in MODELS["BHU1"]["model_params"]}
-            want = bhu1_tag({**fixed, "XAXIS": values["XAXIS"], "YAXIS": values["YAXIS"]})
-            if want != tag:
-                raise ValueError(f"the parameters give the tag {want}, not the selected sweep {tag}")
-            values["TAG"] = tag
-        preset = MODELS[model].get("preset")
-        if preset:
-            for k, want in preset.items():
-                if k not in values or float(values[k]) != want:
-                    raise ValueError(f"{k} must be {want} for this model")
-            if sweep_model("BHCorr", tag) != model:
-                raise ValueError(f"the tag {tag} is not a sweep of this model")
+        for k in MODELS[model]["model_params"]:
+            if k not in values:
+                raise ValueError(f"{k} is not set")
+        want = rgc_tag(values)
+        if want != tag:
+            raise ValueError(f"the parameters give the tag {want}, not the selected sweep {tag}")
+        values["TAG"] = tag
         return values
 
     def _action(self, task, action, params, emit):
-        model, tag, L = params.get("model", "BHCorr"), params.get("tag", ""), params.get("L", "")
-        if not (model in MODELS and RE_TAG.match(tag) and str(L).isdigit()):
+        model, tag = params.get("model", "RGC"), params.get("tag", "")
+        if not (model in MODELS and RE_TAG.match(tag)):
             raise ValueError("no sweep selected")
-        L = int(L)
         m = MODELS[model]
         script = m["scripts"].get("submit" if action in ("preview", "recompute_point") else action)
-        n_edge = int(params["N_EDGE"]) if str(params.get("N_EDGE", "")).isdigit() else None
-        if action in ("submit", "preview", "recompute_obs") and n_edge is not None and L < 2 * n_edge + 3:
-            raise ValueError(f"N_EDGE = {n_edge} leaves fewer than 2 bulk bonds for L = {L} (need L ≥ 2·N_EDGE + 3)")
         if action in ("submit", "preview"):
             values = self._values(model, tag, params, "submit")
-            maxiter, convtol = int(values.get("MAXITER", 2000)), float(values.get("CONVTOL", 1e-6))
-            st = self.status(model, tag, L, n_edge, fresh=True)
+            maxiter, convtol = int(values.get("MAXITER", 30)), float(values.get("CONVTOL", 1e-9))
+            st = self.status(model, tag, fresh=True)
             known = {(p["x"], p["y"]): p for p in st["points"]}
             grid = self._grid(model, params) or list(known)
             force = params.get("FORCE") == "1"
@@ -938,29 +822,27 @@ class Dashboard:
             else:
                 if upload:
                     emit(f"Uploading {len(upload)} state(s) from the laptop to the access point, to resume them ...")
-                    rel = [point_file(model, tag, L, x, y) for x, y in upload]
+                    rel = [point_file(model, tag, x, y) for x, y in upload]
                     rc = self._rsync(rel, self.args.gather_dest + "/", self.remote.path(), emit)
                     if rc != 0:
                         return rc
                 rc = self._sync(params, emit, task)
                 if rc != 0:
                     return rc
-            cmd = f"env {self._env(values)} bash {script} {L} 2>&1"
-            emit(f"$ bash {script} {L}  ({len(todo)} points)")
+            cmd = f"env {self._env(values)} bash {script} 2>&1"
+            emit(f"$ bash {script}  ({len(todo)} points)")
             return self.remote.stream(cmd, emit)
         if action == "recompute_point":
             # One point from scratch (also a converged one), with the SEED the page drew, so the rerun does not
             # reproduce the stored state. The stored state is overwritten.
-            if model != "BHU1":
-                raise ValueError("recomputing a single point is only implemented for BHU1")
             values = self._values(model, tag, params, "submit")
             if "SEED" not in values:
                 raise ValueError("SEED is not set")
             pt = str(params.get("POINT", "")).split()
             if len(pt) != 2:
                 raise ValueError("no point selected")
-            x, y = (f"{float(v):.4f}" for v in pt)
-            st = self.status(model, tag, L, n_edge, fresh=True)
+            x, y = point_value(pt[0], 0), point_value(pt[1], 1)
+            st = self.status(model, tag, fresh=True)
             p = next((q for q in st["points"] if (q["x"], q["y"]) == (x, y)), None)
             if p is not None and p.get("state") in ("idle", "running", "held"):
                 raise ValueError(f"point {x} {y} still has a job in the queue ({p['state']}); remove it first")
@@ -968,11 +850,11 @@ class Dashboard:
             rc = self._sync(params, emit, task)
             if rc != 0:
                 return rc
-            emit(f"$ bash {script} {L}  (point {x} {y} from scratch, SEED = {values['SEED']})")
-            return self.remote.stream(f"env {self._env(values)} bash {script} {L} 2>&1", emit)
+            emit(f"$ bash {script}  (point {x} {y} from scratch, SEED = {values['SEED']})")
+            return self.remote.stream(f"env {self._env(values)} bash {script} 2>&1", emit)
         if action == "recompute_obs":
             values = self._values(model, tag, params, "recompute_obs")
-            st = self.status(model, tag, L, n_edge, fresh=True)
+            st = self.status(model, tag, fresh=True)
             todo = [p for p in st["points"] if p["has_state"] and p["obs"] in ("none", "outdated", "failed")
                     and p["state"] not in ("idle", "running", "held")]
             emit(f"{len(todo)} point(s) need observables (missing, outdated or failed)")
@@ -981,7 +863,7 @@ class Dashboard:
             upload = [p for p in todo if "laptop" in p["where"] and not p["on_remote"]]
             if upload:
                 emit(f"Uploading {len(upload)} state(s) from the laptop to the access point ...")
-                rel = [point_file(model, tag, L, p["x"], p["y"]) for p in upload]
+                rel = [point_file(model, tag, p["x"], p["y"]) for p in upload]
                 rc = self._rsync(rel, self.args.gather_dest + "/", self.remote.path(), emit)
                 if rc != 0:
                     return rc
@@ -989,25 +871,21 @@ class Dashboard:
             if rc != 0:
                 return rc
             values["POINTS"] = ",".join(f"{p['x']} {p['y']}" for p in todo)
-            emit(f"$ bash {script} {L}  ({len(todo)} points)")
-            return self.remote.stream(f"env {self._env(values)} bash {script} {L} 2>&1", emit)
+            emit(f"$ bash {script}  ({len(todo)} points)")
+            return self.remote.stream(f"env {self._env(values)} bash {script} 2>&1", emit)
         if action in ("remove_held", "remove_all"):
-            c = self.condor_constraint(model, tag, L) + (" && JobStatus == 5" if action == "remove_held" else "")
+            c = self.condor_constraint(model, tag) + (" && JobStatus == 5" if action == "remove_held" else "")
             cmd = f"condor_rm \"$USER\" -constraint {shlex.quote(c)} 2>&1"
             emit(f"$ condor_rm (jobs of this sweep{', held only' if action == 'remove_held' else ''})")
             return self.remote.stream(cmd, emit)
         if action == "gather":
-            return self._gather(model, tag, L, emit)
+            return self._gather(model, tag, emit)
         if action == "plot":
-            if not m["plot_script"]:
-                raise ValueError("this model has no plot script: its observables are shown as heatmaps in the grid")
             values = self._values(model, tag, params, "plot")
-            if model == "BHU1" and "OBS_COL" not in values:
-                raise ValueError("choose an observable in 'Colour by' first")
             env = {**os.environ, **values, "DATA_DIR": "data"}
             cmd = [*self.local_julia, f"--project={os.path.join(REPO, 'examples')}", "--startup-file=no",
-                   os.path.join(REPO, m["plot_script"]), str(L)]
-            emit(f"$ julia {m['plot_script']} {L}  (on the laptop, data in {self.args.gather_dest}/data)")
+                   os.path.join(REPO, m["plot_script"]), tag]
+            emit(f"$ julia {m['plot_script']} {tag}  (on the laptop, data in {self.args.gather_dest}/data)")
             return stream(cmd, emit, cwd=self.args.gather_dest, env=env)
         raise ValueError(f"unknown action {action}")
 
@@ -1023,15 +901,15 @@ class Dashboard:
         finally:
             os.unlink(listfile)
 
-    def _gather(self, model, tag, L, emit):
+    def _gather(self, model, tag, emit):
         """Copy the finished results of this sweep to the laptop, then delete them and their logs on the access point."""
         m = MODELS[model]
-        X, Y = axes_of(model, tag)
-        data = f"data/{m['dir']}/{tag}/L{L}"
-        logs = f"logs/{m['dir']}/{tag}/L{L}/condor"
-        ite, obs = m["prefix"]["ite"].format(L=L), m["prefix"]["obs"].format(L=L)
+        X, Y = axes_of(model)
+        data = f"data/{m['dir']}/{tag}"
+        logs = f"logs/{m['dir']}/{tag}/condor"
+        ite, obs = m["prefix"]["ite"], m["prefix"]["obs"]
         a, b = m["attrs"]
-        c = shlex.quote(self.condor_constraint(model, tag, L))
+        c = shlex.quote(self.condor_constraint(model, tag))
         # Result files older than GATHER_MIN_AGE min of points without a job in the queue (any stage)
         cmd = (f"echo @@FILES; [ -d {data} ] && find {data} -type f \\( -name '{Y}*.jld2' -o -name '{Y}*_obs.csv' \\) "
                f"-mmin +{GATHER_MIN_AGE}; "
@@ -1049,7 +927,7 @@ class Dashboard:
                 active.update(job_points(job, m["attrs"]))
         files, points = [], set()
         for path in s.get("FILES", "").splitlines():
-            mt = re.match(rf"^{re.escape(data)}/{X}(-?\d+\.\d{{4}})/{Y}(-?\d+\.\d{{4}})(_obs\.csv|\.jld2)$", path.strip())
+            mt = re.match(rf"^{re.escape(data)}/{X}(-?\d+(?:\.\d{{4}})?)/{Y}(-?\d+\.\d{{4}})(_obs\.csv|\.jld2)$", path.strip())
             if mt and (mt.group(1), mt.group(2)) not in active:
                 files.append(path.strip())
                 points.add((mt.group(1), mt.group(2)))
@@ -1069,17 +947,16 @@ class Dashboard:
             return 1
         emit(f"Copied to {os.path.join(self.args.gather_dest, data)}")
         # Logs of the gathered points, and (if no job of this sweep is left) the cluster logs, points and submit files
-        rm = [f"rm -f {logs}/{ite}_{X}{x}_{Y}{y}_*.out {logs}/{ite}_{X}{x}_{Y}{y}_*.err "
-              f"{logs}/obs/{obs}_{X}{x}_{Y}{y}_*.out {logs}/obs/{obs}_{X}{x}_{Y}{y}_*.err" for x, y in sorted(points)]
+        rm = [f"rm -f {logs}/{ite}_{X}{x}_{Y}{y}_*.out {logs}/{ite}_{X}{x}_{Y}{y}_*.err" for x, y in sorted(points)]
         if not active:
             rm.append(f"rm -f {logs}/*.log {logs}/points_*.txt {logs}/resume_*.txt {logs}/*.submit {logs}/obs/*.log "
-                      f"{logs}/obs/points_*.txt {logs}/obs/*.submit")
+                      f"{logs}/obs/points_*.txt {logs}/obs/*.submit {logs}/obs/{obs}_*.out {logs}/obs/{obs}_*.err")
         rm.append(f"for d in {data} logs/{m['dir']}/{tag}; do [ -d \"$d\" ] && find \"$d\" -type d -empty -delete; done; true")
         rc, _, err = self.remote.run("; ".join(rm), timeout=120)
         emit(f"Deleted the logs of {len(points)} gathered point(s) on the access point"
              + ("" if active else ", and the cluster logs and submit files (no job of this sweep left)")
              + ("" if rc == 0 else f" (with errors: {err.strip()})"))
-        self.local_cache.pop((model, tag, L), None)
+        self.local_cache.pop((model, tag), None)
         return 0
 
     def info(self):
@@ -1119,18 +996,17 @@ def make_handler(dash):
                 if u.path == "/api/sweeps":
                     return self._send(200, dash.sweeps())
                 if u.path == "/api/status":
-                    n_edge = int(q["n_edge"]) if q.get("n_edge", "").isdigit() else None
-                    return self._send(200, dash.status(q.get("model", "BHCorr"), q["tag"], q["L"], n_edge, q.get("fresh") == "1"))
+                    return self._send(200, dash.status(q.get("model", "RGC"), q["tag"], q.get("fresh") == "1"))
                 if u.path == "/api/log":
-                    return self._send(200, {"text": dash.log(q.get("model", "BHCorr"), q["tag"], q["L"], q["x"], q["y"],
+                    return self._send(200, {"text": dash.log(q.get("model", "RGC"), q["tag"], q["x"], q["y"],
                                                              q.get("stage", "ite"))})
                 if u.path == "/api/progress":
-                    return self._send(200, dash.progress(q.get("model", "BHCorr"), q["tag"], q["L"], q.get("x"), q.get("y")))
+                    return self._send(200, dash.progress(q.get("model", "RGC"), q["tag"], q.get("x"), q.get("y")))
                 if u.path == "/api/plot":
-                    model = q.get("model", "BHCorr")
-                    dash.check_sweep(model, q["tag"], q["L"])
-                    path = dash.plot_file(model, q["tag"], q["L"], q.get("obs"))
-                    if not path or not os.path.isfile(path):
+                    model = q.get("model", "RGC")
+                    dash.check_sweep(model, q["tag"])
+                    path = dash.plot_file(model, q["tag"])
+                    if not os.path.isfile(path):
                         return self._send(404, {"error": "no plot yet"})
                     with open(path, "rb") as f:
                         return self._send(200, f.read(), "image/png")
@@ -1164,95 +1040,92 @@ def make_handler(dash):
 
 def selftest():
     remote = {"points": [
-        {"t": "0.1000", "mu": "0.2000", "state": True, "converged": True, "eps": 1e-7, "obs": True, "n_edge": 2,
-         "obs_version": "v2", "error": None},
-        {"t": "0.2000", "mu": "0.2000", "state": True, "converged": False, "eps": 1e-3, "obs": False, "error": None}],
-        "planned": [["0.1000", "0.2000"], ["0.3000", "0.2000"], ["0.3000", "0.4000"], ["0.2000", "0.4000"]]}
+        {"x": "12", "y": "0.5000", "state": True, "converged": True, "eps": 1e-10, "obs": True, "obs_version": "v2",
+         "error": None, "values": {"S_mid": 0.41}},
+        {"x": "24", "y": "0.5000", "state": True, "converged": False, "eps": 1e-3, "obs": False, "error": None}],
+        "planned": [["12", "0.5000"], ["48", "0.5000"], ["48", "1.0000"], ["24", "1.0000"]]}
     local = {"points": [
-        {"t": "0.1000", "mu": "0.2000", "state": True, "converged": False, "eps": 1e-3, "obs": True, "n_edge": 2,
-         "obs_version": "v1", "error": None},                                     # older copy: remote wins
-        {"t": "0.1000", "mu": "0.4000", "state": True, "converged": False, "eps": 1e-3, "maxiter": 2000, "convtol": 1e-6,
-         "obs": True, "n_edge": 2, "obs_version": "v1", "error": None},           # gathered, obs from an old script
-        {"t": "0.5000", "mu": "0.2000", "state": True, "converged": True, "eps": 1e-8, "maxiter": 2000, "convtol": 1e-6,
-         "obs": True, "n_edge": 1, "obs_version": "v2", "error": None}]}          # gathered, other N_EDGE
+        {"x": "12", "y": "0.5000", "state": True, "converged": False, "eps": 1e-3, "obs": True, "obs_version": "v1",
+         "error": None},                                                          # older copy: remote wins
+        {"x": "12", "y": "1.0000", "state": True, "converged": False, "eps": 1e-3, "maxiter": 30, "convtol": 1e-9,
+         "obs": True, "obs_version": "v1", "error": None},                       # gathered, obs from an old script
+        {"x": "96", "y": "0.5000", "state": True, "converged": True, "eps": 1e-10, "maxiter": 30, "convtol": 1e-9,
+         "obs": True, "obs_version": "v2", "error": None}]}                      # gathered, up to date
     queue = [
-        {"ClusterId": 7, "ProcId": 0, "JobStatus": 2, "BHC_stage": "ite", "BHC_t": "0.2000", "BHC_mu": "0.2000"},
-        {"ClusterId": 7, "ProcId": 1, "JobStatus": 5, "BHC_stage": "ite", "BHC_t": "0.3000", "BHC_mu": "0.2000",
+        {"ClusterId": 7, "ProcId": 0, "JobStatus": 2, "BHC_stage": "ite", "BHC_x": "24", "BHC_y": "0.5000"},
+        {"ClusterId": 7, "ProcId": 1, "JobStatus": 5, "BHC_stage": "ite", "BHC_x": "48", "BHC_y": "0.5000",
          "HoldReason": "Error from slot: failed to transfer output"},
-        {"ClusterId": 9, "ProcId": 0, "JobStatus": 1, "BHC_stage": "ite", "BHC_t": "0.4000", "BHC_mu": "0.2000"}]
+        {"ClusterId": 9, "ProcId": 0, "JobStatus": 1, "BHC_stage": "ite", "BHC_x": "64", "BHC_y": "0.5000"}]
     history = [{"ClusterId": 5, "ProcId": 3, "JobStatus": 4, "ExitCode": 1, "CompletionDate": 100, "BHC_stage": "ite",
-                "BHC_t": "0.3000", "BHC_mu": "0.4000"},
+                "BHC_x": "48", "BHC_y": "1.0000"},
                {"ClusterId": 4, "ProcId": 0, "JobStatus": 4, "ExitCode": 0, "CompletionDate": 90, "BHC_stage": "ite",
-                "BHC_t": "0.1000", "BHC_mu": "0.2000", "RemoteWallClockTime": 5400.0, "NumJobStarts": 2,
+                "BHC_x": "12", "BHC_y": "0.5000", "RemoteWallClockTime": 5400.0, "NumJobStarts": 2,
                 "RequestMemory": 6144, "ResidentSetSize": 3145728}]
-    recs = {(p["x"], p["y"]): p for p in merge(remote, local, queue, history, "v2", 2)}
+    recs = {(p["x"], p["y"]): p for p in merge(remote, local, queue, history, "v2")}
     got = {k: (p["state"], p["obs"]) for k, p in recs.items()}
-    want = {("0.1000", "0.2000"): ("done", "done"), ("0.1000", "0.4000"): ("unconverged", "outdated"),
-            ("0.2000", "0.2000"): ("running", "none"), ("0.3000", "0.2000"): ("held", "none"),
-            ("0.3000", "0.4000"): ("failed", "none"), ("0.2000", "0.4000"): ("none", "none"),
-            ("0.4000", "0.2000"): ("idle", "none"), ("0.5000", "0.2000"): ("done", "outdated")}
+    want = {("12", "0.5000"): ("done", "done"), ("12", "1.0000"): ("unconverged", "outdated"),
+            ("24", "0.5000"): ("running", "none"), ("48", "0.5000"): ("held", "none"),
+            ("48", "1.0000"): ("failed", "none"), ("24", "1.0000"): ("none", "none"),
+            ("64", "0.5000"): ("idle", "none"), ("96", "0.5000"): ("done", "done")}
     assert got == want, f"\n got  {got}\n want {want}"
-    assert recs[("0.1000", "0.2000")]["where"] == ["laptop", "access point"]
-    j = recs[("0.1000", "0.2000")]["job"]   # finished job attached to a done point
+    assert [r["x"] for r in merge(remote, local, queue, history, "v2")][:2] == ["12", "12"]   # sorted numerically
+    assert recs[("12", "0.5000")]["where"] == ["laptop", "access point"] and recs[("12", "0.5000")]["values"]["S_mid"] == 0.41
+    j = recs[("12", "0.5000")]["job"]   # finished job attached to a done point
     assert j["id"] == "4.0" and j["runtime"] == 5400.0 and j["starts"] == 2 and j["mem_peak"] == 3072, j
-    assert recs[("0.5000", "0.2000")]["job"] is None   # no history job: no info
-    assert recs[("0.1000", "0.4000")]["where"] == ["laptop"] and not recs[("0.1000", "0.4000")]["on_remote"]
-    # submit decisions (MAXITER 2000 / 4000, CONVTOL 1e-6)
-    assert needs_run(recs[("0.2000", "0.4000")], 2000, 1e-6) == "run"
-    assert needs_run(recs[("0.5000", "0.2000")], 2000, 1e-6) is None              # converged
-    assert needs_run(recs[("0.1000", "0.4000")], 2000, 1e-6) is None              # unconverged, same settings
-    assert needs_run(recs[("0.1000", "0.4000")], 4000, 1e-6) == "resume"          # more steps: continue the state
-    assert needs_run(recs[("0.1000", "0.4000")], 2000, 1e-8) == "rerun"           # only a smaller CONVTOL
-    assert needs_run(recs[("0.2000", "0.2000")], 4000, 1e-6) is None              # in the queue
-    assert needs_run(recs[("0.5000", "0.2000")], 2000, 1e-6, force=True) == "run"
+    assert recs[("96", "0.5000")]["job"] is None   # no history job: no info
+    assert recs[("12", "1.0000")]["where"] == ["laptop"] and not recs[("12", "1.0000")]["on_remote"]
+    # submit decisions (MAXITER 30 / 60, CONVTOL 1e-9)
+    assert needs_run(recs[("24", "1.0000")], 30, 1e-9) == "run"
+    assert needs_run(recs[("96", "0.5000")], 30, 1e-9) is None              # converged
+    assert needs_run(recs[("12", "1.0000")], 30, 1e-9) is None              # unconverged, same settings
+    assert needs_run(recs[("12", "1.0000")], 60, 1e-9) == "resume"          # more steps: continue the state
+    assert needs_run(recs[("12", "1.0000")], 30, 1e-10) == "rerun"          # only a smaller CONVTOL
+    assert needs_run(recs[("24", "0.5000")], 60, 1e-9) is None              # in the queue
+    assert needs_run(recs[("96", "0.5000")], 30, 1e-9, force=True) == "run"
     assert sections("@@A\n1\n2\n@@B\n@@END\n") == {"A": "1\n2", "B": "", "END": ""}
     assert parse_json_section("warning\n[1,2]\n", None) == [1, 2]
     # observables jobs of several points (BHC_points): a running chunk applies to each of its points, a finished one
-    # is attached to them; an old single-point obs job is still matched
-    assert job_points({"BHC_points": "0.1000_0.2000,0.2000_0.2000"}) == [("0.1000", "0.2000"), ("0.2000", "0.2000")]
-    assert job_points({"BHC_t": "0.1000", "BHC_mu": "0.2000"}) == [("0.1000", "0.2000")] and job_points({}) == []
-    q2 = queue + [{"ClusterId": 11, "ProcId": 0, "JobStatus": 2, "BHC_stage": "obs",
-                   "BHC_points": "0.2000_0.2000,0.1000_0.4000"}]
+    # is attached to them
+    assert job_points({"BHC_points": "12_0.5000,24_0.5000"}) == [("12", "0.5000"), ("24", "0.5000")]
+    assert job_points({"BHC_x": "12", "BHC_y": "0.5000"}) == [("12", "0.5000")] and job_points({}) == []
+    q2 = queue + [{"ClusterId": 11, "ProcId": 0, "JobStatus": 2, "BHC_stage": "obs", "BHC_points": "24_0.5000,12_1.0000"}]
     h2 = history + [{"ClusterId": 10, "ProcId": 1, "JobStatus": 4, "ExitCode": 1, "CompletionDate": 95, "BHC_stage": "obs",
-                     "BHC_points": "0.1000_0.2000,0.3000_0.4000", "RemoteWallClockTime": 900.0},
-                    {"ClusterId": 3, "ProcId": 0, "JobStatus": 4, "ExitCode": 0, "CompletionDate": 80, "BHC_stage": "obs",
-                     "BHC_t": "0.5000", "BHC_mu": "0.2000"}]
-    r2 = {(p["x"], p["y"]): p for p in merge(remote, local, q2, h2, "v2", 2)}
-    assert r2[("0.2000", "0.2000")]["obs"] == "running" and r2[("0.1000", "0.4000")]["obs"] == "running"
-    assert r2[("0.2000", "0.2000")]["obs_job"]["id"] == "11.0"
-    assert r2[("0.1000", "0.2000")]["obs"] == "done" and r2[("0.1000", "0.2000")]["obs_job"]["id"] == "10.1"   # its point ok, another failed
-    assert r2[("0.3000", "0.4000")]["obs"] == "none"                     # no state: not "failed"
-    assert r2[("0.5000", "0.2000")]["obs"] == "outdated" and r2[("0.5000", "0.2000")]["obs_job"]["id"] == "3.0"
-    assert point_constraint("0.1", "0.2") == '((BHC_t =?= "0.1" && BHC_mu =?= "0.2") || stringListMember("0.1_0.2", BHC_points) =?= true)'
+                     "BHC_points": "12_0.5000,48_1.0000", "RemoteWallClockTime": 900.0}]
+    r2 = {(p["x"], p["y"]): p for p in merge(remote, local, q2, h2, "v2")}
+    assert r2[("24", "0.5000")]["obs"] == "running" and r2[("12", "1.0000")]["obs"] == "running"
+    assert r2[("24", "0.5000")]["obs_job"]["id"] == "11.0"
+    assert r2[("12", "0.5000")]["obs"] == "done" and r2[("12", "0.5000")]["obs_job"]["id"] == "10.1"   # its point ok, another failed
+    assert r2[("48", "1.0000")]["obs"] == "none"                     # no state: not "failed"
+    assert point_constraint("12", "0.5000") == \
+        '((BHC_x =?= "12" && BHC_y =?= "0.5000") || stringListMember("12_0.5000", BHC_points) =?= true)'
     # progress: a job of the old run_julia.sh (no markers) hanging in Pkg.instantiate
     old_out = "Host: x\nWelcome to Julia!\nNow installing Juliaup\nJulia was successfully installed\nJulia 1.12.6 (juliaup), HOME = /tmp/k"
     pr = parse_progress(old_out, "info: downloading installer\n   Configure Default Julia version set to '1.12.6'.")
     assert pr["phase"] == "setup: Pkg.instantiate" and pr["phase_since"] is None and pr["iteration"] is None, pr
-    # old format in the ITE (no time stamps), colored log lines
-    pr = parse_progress(old_out + "\n== 09:32:05 julia hpc/BoseHubbardCorrelated_NormalizedITE.jl 10 0.0600 1.3000\n",
-                        "[ Info: Iteration 3, cap = 16\n[ Info: \x1b[36mPartition function\x1b[39m\n"
-                        "[ Info: \x1b[35mCompress\x1b[39m\n")
-    assert (pr["phase"], pr["phase_since"], pr["iteration"], pr["cap"], pr["step"], pr["step_since"]) == \
-        ("ITE", "09:32:05", 3, 16, "Compress", None), pr
-    # new format: markers and time stamps
+    # markers and time stamps: setup, then the warm-up (explicit steps) and the implicit steps
     new_out = ("== 10:00:00 setup: waiting for the setup lock\n== 10:00:00 setup: julia install\nJulia 1.12.6 (juliaup)\n"
                "== 10:00:05 setup: Pkg.instantiate (attempt 1 of 3)\n")
     pr = parse_progress(new_out, "  Installed X\n")
     assert (pr["phase"], pr["phase_since"]) == ("setup: Pkg.instantiate (attempt 1 of 3)", "10:00:05"), pr
-    ite_err = ("[ Info: 10:09:00 Iteration 1, cap = 4\n[ Info: 10:09:01 Partition function\n"
-               "[ Info: 10:09:40 Convergence error: (E, dE) = (-0.28, 0.25)\n[ Info: 10:09:40 Finalize\n"
-               "[ Info: 10:09:41 Iteration 2, cap = 4\n[ Info: 10:09:41 Normalization filter\n")
-    pr = parse_progress(new_out + "== 10:09:00 julia hpc/BoseHubbardCorrelated_NormalizedITE.jl 6 0.1 0.5\n", ite_err)
-    assert (pr["phase"], pr["iteration"], pr["step"], pr["step_since"], pr["dE"]) == \
-        ("ITE", 2, "Normalization filter", "10:09:41", 0.25), pr
-    pr = parse_progress(new_out + "== 10:09:00 julia hpc/BoseHubbardCorrelated_NormalizedITE.jl 6 0.1 0.5\n"
-                        "== 11:00:00 julia hpc/observables_BoseHubbardCorrelated_NormalizedITE.jl 6 0.1 0.5\n", ite_err)
-    assert (pr["phase"], pr["phase_since"], pr["iteration"]) == ("observables", "11:00:00", 2), pr
-    dump = ("@@JOB 7.1 ite 0.1000 0.5000\n@@OUT\n" + old_out + "\n\n@@ERR\n\n"
-            "@@JOB 7.2 ite 0.2000 0.5000\n@@OUT\n" + new_out + "\n@@ERR\n" + ite_err + "\n@@END\n")
+    warm_err = ("[ Info: 10:08:59 Warm-up: 100 explicit steps\n"
+                "[ Info: 10:09:00 Iteration 1, cap = 8\n[ Info: 10:09:01 \x1b[36mPartition function\x1b[39m\n"
+                "[ Info: 10:09:40 Convergence error: (E, dE) = (-0.28, 0.25)\n"
+                "[ Info: 10:09:41 Iteration 2, cap = 8\n[ Info: 10:09:41 Normalization filter\n")
+    run = new_out + "== 10:08:50 julia hpc/RandomGoldenChain_HybridITE.jl 24 0.5000\n"
+    pr = parse_progress(run, warm_err)
+    assert (pr["phase"], pr["stage"], pr["iteration"], pr["step"], pr["step_since"], pr["dE"]) == \
+        ("ITE", "Warm-up", 2, "Normalization filter", "10:09:41", 0.25), pr
+    impl_err = warm_err + ("[ Info: 10:20:00 Implicit: at most 30 steps\n[ Info: 10:20:01 Iteration 1, cap = 16\n"
+                           "[ Info: 10:20:30 Convergence error: (E, dE) = (-0.70, 1e-4)\n")
+    pr = parse_progress(run, impl_err)
+    assert (pr["stage"], pr["iteration"], pr["cap"], pr["step"], pr["dE"]) == ("Implicit", 1, 16, "Convergence error", 1e-4), pr
+    pr = parse_progress(run + "== 11:00:00 julia hpc/observables_RandomGoldenChain_HybridITE.jl 24 0.5000\n", impl_err)
+    assert (pr["phase"], pr["phase_since"]) == ("observables", "11:00:00"), pr
+    dump = ("@@JOB 7.1 ite 12 0.5000\n@@OUT\n" + old_out + "\n\n@@ERR\n\n"
+            "@@JOB 7.2 ite 24 0.5000\n@@OUT\n" + new_out + "\n@@ERR\n" + warm_err + "\n@@END\n")
     jobs = parse_progress_dump(dump)
-    assert [(j["id"], j["x"], j["phase"]) for j in jobs] == [("7.1", "0.1000", "setup: Pkg.instantiate"),
-                                                              ("7.2", "0.2000", "setup: Pkg.instantiate (attempt 1 of 3)")]
+    assert [(j["id"], j["x"], j["phase"]) for j in jobs] == [("7.1", "12", "setup: Pkg.instantiate"),
+                                                              ("7.2", "24", "setup: Pkg.instantiate (attempt 1 of 3)")]
     # stall flag: 27 s CPU in 19 h
     ji = job_info({"ClusterId": 1, "ProcId": 0, "JobStatus": 2, "JobCurrentStartDate": 1000, "RemoteUserCpu": 20,
                    "RemoteSysCpu": 7, "RequestCpus": 8}, now=1000 + 19 * 3600)
@@ -1268,78 +1141,32 @@ def selftest():
                    "ResidentSetSize": 2500000, "ResidentSetSize_RAW": 2171020}, now=2000)
     assert ji["mem_peak"] == 2442 and abs(ji["mem_frac"] - 2442 / 8192) < 1e-12 and abs(ji["mem_now"] - 2171020 / 1024) < 1e-9
     assert "mem_req" not in job_info({"ClusterId": 1, "ProcId": 0, "JobStatus": 1})
-    # ---- BHU1: free axes, tag built here, points matched through BHC_x / BHC_y
-    fixed = {"T": "0.1", "U": "1.0", "DELTA": "0.0", "OMEGA": "0.0", "R": "0.0", "FILLING": "1", "NMAX": "4",
-             "DTAU": "0.05", "MAXD": "32"}
-    tag = bhu1_tag({**fixed, "XAXIS": "t", "YAXIS": "Delta"})
-    assert tag == "t-Delta_U1.0_Omega0.0_r0.0_f1_nmax4_dtau0.05_D32", tag
-    assert bhu1_tag({**fixed, "XAXIS": "Omega", "YAXIS": "r"}) == "Omega-r_t0.1_U1.0_Delta0.0_f1_nmax4_dtau0.05_D32"
-    assert axes_of("BHU1", tag) == ("t", "Delta") and axes_of("BHCorr", "U1.0_r0.0") == ("t", "mu")
-    assert point_file("BHU1", tag, 8, "0.1000", "0.3000") == \
-        f"data/BoseHubbardU1_NormalizedITE/{tag}/L8/t0.1000/Delta0.3000.jld2"
-    assert point_file("BHCorr", "U1.0_x", 6, "0.1000", "0.2000", "_obs.csv") == \
-        "data/BoseHubbardCorrelated_NormalizedITE/U1.0_x/L6/t0.1000/mu0.2000_obs.csv"
-    try:
-        bhu1_tag({**fixed, "XAXIS": "t", "YAXIS": "t"})
-        raise AssertionError("equal axes accepted")
-    except ValueError:
-        pass
-    u_remote = {"points": [{"x": "0.1000", "y": "0.3000", "state": True, "converged": True, "eps": 1e-8, "obs": True,
-                            "n_edge": 1, "obs_version": "w", "error": None, "values": {"S_bar": 0.21, "S_bstd": 0.05}}],
-                "planned": [["0.1000", "0.3000"], ["0.2000", "0.3000"]]}
-    u_queue = [{"ClusterId": 20, "ProcId": 0, "JobStatus": 2, "BHC_model": "BHU1", "BHC_stage": "ite",
-                "BHC_x": "0.2000", "BHC_y": "0.3000"}]
-    u = {(p["x"], p["y"]): p for p in merge(u_remote, {"points": []}, u_queue, [], "w", 1, MODELS["BHU1"]["attrs"])}
-    assert (u[("0.1000", "0.3000")]["state"], u[("0.1000", "0.3000")]["obs"]) == ("done", "done")
-    assert u[("0.1000", "0.3000")]["values"]["S_bar"] == 0.21 and u[("0.2000", "0.3000")]["state"] == "running"
-    assert point_constraint("0.1", "0.2", ("BHC_x", "BHC_y")) == \
-        '((BHC_x =?= "0.1" && BHC_y =?= "0.2") || stringListMember("0.1_0.2", BHC_points) =?= true)'
-    assert "XAXIS" in script_params("BHU1", "submit") and "T" in script_params("BHU1", "submit")
-    assert "SEED" in script_params("BHU1", "submit") and "SEED" not in script_params("BHCorr", "submit")
-    assert "XAXIS" not in script_params("BHCorr", "submit") and "TS" not in script_params("BHCorr", "submit")
+    # ---- tag, files, grid and parameters
+    fixed = {"TAU_WARM": "5.0", "DTAU_WARM": "0.05", "D_WARM": "8", "DTAU": "1.0", "MAXD": "16"}
+    tag = rgc_tag(fixed)
+    assert tag == "L-a_tw5.0_dtw0.05_Dw8_dt1.0_D16", tag
+    assert axes_of("RGC") == ("L", "a")
+    assert point_file("RGC", tag, "24", "0.5000") == f"data/RandomGoldenChain_HybridITE/{tag}/L24/a0.5000.jld2"
+    assert point_file("RGC", tag, "24", "0.5000", "_obs.csv") == f"data/RandomGoldenChain_HybridITE/{tag}/L24/a0.5000_obs.csv"
+    assert Dashboard._grid("RGC", {"LS": "12 24.0", "AS": "0.5 1"}) == \
+        [("12", "0.5000"), ("12", "1.0000"), ("24", "0.5000"), ("24", "1.0000")]
+    assert RE_POINT.match("24") and RE_POINT.match("0.5000") and not RE_POINT.match("0.5") and not RE_POINT.match("2;rm")
+    assert "SEED" in script_params("RGC", "submit") and "TAU_WARM" in script_params("RGC", "submit")
+    assert "LMIN" in script_params("RGC", "plot") and "LMIN" not in script_params("RGC", "submit")
     # the parameters must give the selected sweep's tag
     d = Dashboard.__new__(Dashboard)
-    v = d._values("BHU1", tag, {**fixed, "XAXIS": "t", "YAXIS": "Delta", "MAXITER": "100"}, "submit")
-    assert v["TAG"] == tag and v["XAXIS"] == "t" and v["MAXITER"] == "100"
-    try:
-        d._values("BHU1", tag, {**fixed, "U": "2.0", "XAXIS": "t", "YAXIS": "Delta"}, "submit")
-        raise AssertionError("tag mismatch accepted")
-    except ValueError:
-        pass
-    # the plot action: observable and window passed, a bad column name refused
-    v = d._values("BHU1", tag, {**fixed, "XAXIS": "t", "YAXIS": "Delta", "OBS_COL": "S_bar", "LOG": "0", "XMIN": "0.05",
-                                "YMAX": "", "MAXITER": "100"}, "plot")
-    assert v["TAG"] == tag and v["OBS_COL"] == "S_bar" and v["XMIN"] == "0.05" and "YMAX" not in v and "MAXITER" not in v
-    try:
-        d._values("BHU1", tag, {**fixed, "XAXIS": "t", "YAXIS": "Delta", "OBS_COL": "S_bar;rm"}, "plot")
-        raise AssertionError("bad OBS_COL accepted")
-    except ValueError:
-        pass
-    assert set(script_params("BHCorr", "plot")) == set(MODELS["BHCorr"]["model_params"] + MODELS["BHCorr"]["plot_params"])
-    assert Dashboard._grid("BHU1", {"XS": "0.1 0.2", "YS": "0"}) == [("0.1000", "0.0000"), ("0.2000", "0.0000")]
-    # ---- BHRand: a preset of BHCorr, sweeps assigned by tag
-    rtag = "U1.0_r0.0_Delta0.0_Omega0.5_nmax4_dtau0.05_D16"
-    assert sweep_model("BHCorr", rtag) == "BHRand" and sweep_model("BHCorr", "U1.0_r0.0_Delta0.2_Omega0.5_nmax4_dtau0.05_D16") == "BHCorr"
-    assert sweep_model("BHCorr", "U1.0_r0_Delta0_Omega0.50_nmax4_dtau0.05_D16") == "BHRand" and sweep_model("BHU1", rtag) == "BHU1"
-    assert axes_of("BHRand", rtag) == ("t", "mu")
-    assert point_file("BHRand", rtag, 6, "0.1000", "0.2000") == point_file("BHCorr", rtag, 6, "0.1000", "0.2000")
-    rp = {"U": "1.0", "R": "0.0", "DELTA": "0.0", "OMEGA": "0.5", "NMAX": "4", "DTAU": "0.05", "MAXD": "16"}
-    assert d._values("BHRand", rtag, rp, "submit")["OMEGA"] == "0.5"
-    for bad in ({**rp, "OMEGA": "0.3"}, {k: v for k, v in rp.items() if k != "DELTA"}):
+    v = d._values("RGC", tag, {**fixed, "MAXITER": "60", "LS": "12 24"}, "submit")
+    assert v["TAG"] == tag and v["MAXITER"] == "60" and "LS" not in v
+    for bad in ({**fixed, "MAXD": "32"}, {k: x for k, x in fixed.items() if k != "DTAU"}, {**fixed, "MAXITER": "3;rm"}):
         try:
-            d._values("BHRand", rtag, bad, "submit")
-            raise AssertionError("preset violation accepted")
+            d._values("RGC", tag, bad, "submit")
+            raise AssertionError(f"accepted {bad}")
         except ValueError:
             pass
-    try:
-        d._values("BHRand", "U1.0_r0.0_Delta0.2_Omega0.5_nmax4_dtau0.05_D16", {**rp, "DELTA": "0.0"}, "submit")
-        raise AssertionError("tag of another model accepted")
-    except ValueError:
-        pass
-    assert script_params("BHRand", "plot") == MODELS["BHCorr"]["model_params"]
+    v = d._values("RGC", tag, {**fixed, "LMIN": "24", "MAXITER": "60"}, "plot")
+    assert v["LMIN"] == "24" and "MAXITER" not in v
     d.args = argparse.Namespace(gather_dest="/x")
-    assert d.plot_file("BHRand", rtag, 6) == f"/x/plots/BoseHubbardCorrelated_NormalizedITE_{rtag}_L6_mu.png"
-    assert d.plot_file("BHCorr", rtag, 6) == f"/x/plots/BoseHubbardCorrelated_NormalizedITE_{rtag}_L6.png"
+    assert d.plot_file("RGC", tag) == f"/x/plots/RandomGoldenChain_HybridITE_{tag}.png"
     print("selftest ok")
 
 

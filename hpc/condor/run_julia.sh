@@ -22,7 +22,7 @@
 
 set -euo pipefail
 
-# REMOVE_STATES=1 (observables jobs of hpc/condor/obs_BHCorr.sh, which transfer back their whole data folder): on any
+# REMOVE_STATES=1 (observables jobs of hpc/condor/obs_RGC.sh, which transfer back their whole data folder): on any
 # exit, delete the transferred states (*.jld2 under $DATA_DIR) in the sandbox, so only the results go back and the
 # states on the access point are never overwritten. Only inside a condor sandbox (_CONDOR_SCRATCH_DIR).
 if [ "${REMOVE_STATES:-0}" = "1" ] && [ -n "${_CONDOR_SCRATCH_DIR:-}" ] && [ "$(pwd -P)" = "$(cd "$_CONDOR_SCRATCH_DIR" && pwd -P)" ]; then
