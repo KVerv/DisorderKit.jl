@@ -421,6 +421,7 @@ struct Groundstate_FiniteImplicitITE <: AbstractAlgorithm
     krylov_tol::Float64
     krylov_maxiter::Int
     norm_reset_threshold::Union{Nothing, Float64}   # RMS log Z(u) over the assessment words above which the norm is reset
+                                                    # (0.005, below disorder_itebd's 0.02: the Z-weighted energy then stays unbiased)
     norm_reset_sweeps::Int
     n_assess::Int
     seed::Int
@@ -436,7 +437,7 @@ struct Groundstate_FiniteImplicitITE <: AbstractAlgorithm
                                            cross_width_ratio::Union{Nothing, Real} = nothing, cross_width::Union{Nothing, Int} = nothing,
                                            cross_cycles::Int = 3, filter_tail_tol::Real = 1e-6, max_phase::Real = 0.5,
                                            filter_cap::Union{Nothing, Real} = nothing, krylov_tol::Real = 1e-10, krylov_maxiter::Int = 25,
-                                           norm_reset_threshold::Union{Nothing, Real} = 0.02, norm_reset_sweeps::Int = 2,
+                                           norm_reset_threshold::Union{Nothing, Real} = 0.005, norm_reset_sweeps::Int = 2,
                                            n_assess::Int = 128, seed::Int = 20266002, convtol::Real = 1e-8, maxiter::Int = 100,
                                            verbosity::Int = 0, timer_output::TimerOutput = TimerOutput(),
                                            finalizer::Finalizer = Finalizer(Float64, energy_density))

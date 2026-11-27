@@ -424,7 +424,7 @@ all_words(ψ) = [collect(w) for w in Iterators.product(eachindex.(ψ.ps)...)]
         @test median(residuals(3)) > 1e-3
 
         # Random transverse-field Ising chain, L = 8: a short explicit warm-up, then implicit steps with dτ = 1 against the
-        # exact free-fermion solution (the reset threshold below the default keeps the Z-weighted energy unbiased)
+        # exact free-fermion solution
         W = 0.8
         Js, hs, ps = [1.0, exp(-2W)], [1.0, exp(-2W)], fill(0.25, 4)
         H = DisorderKit.random_transverse_field_ising(Js, hs)
@@ -433,7 +433,7 @@ all_words(ψ) = [collect(w) for w in Iterators.product(eachindex.(ψ.ps)...)]
         @test ff.exact
         ψw, _, iw = DisorderKit.groundstate(DisorderKit.plus_state(H, ps, Lr), H, 0.1,
                                             DisorderKit.Groundstate_FiniteNormalizedITE(; maxD = 8, maxiter = 30, convtol = 0.0))
-        alg = DisorderKit.Groundstate_FiniteImplicitITE(; maxD = 16, maxiter = 15, convtol = 0.0, norm_reset_threshold = 0.005)
+        alg = DisorderKit.Groundstate_FiniteImplicitITE(; maxD = 16, maxiter = 15, convtol = 0.0)
         ψ, data, info = DisorderKit.groundstate(ψw, H, 1.0, alg)
         @test length(info.Es) == length(data) == 15
         @test sum(info.linear_misses) == 0

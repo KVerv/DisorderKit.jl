@@ -15,6 +15,8 @@
 #      (b) across L, a fit of S(L/2) = (c/6) ln(2L/π) + s₀ (L/2 even for every L, so the oscillation is the same),
 #      (c) finite-entanglement check: at the largest L the final cap D_max of the bond (number of multiplets) is scanned,
 #          showing how the fitted c converges with the bond dimension.
+# 3. Implicit imaginary time steps (Groundstate_FiniteImplicitITE) at the largest L: the explicit ground state at cap 8
+#    refined by Crank-Nicolson steps with Δτ = 1 at the final cap, against DMRG.
 using TensorKit, MPSKit, DisorderKit, LinearAlgebra, Printf, CairoMakie
 
 # Model
@@ -108,6 +110,13 @@ push!(scan, (; D = D_max, c = results[end].fit[1], S_mid = results[end].S[L_scan
 for s in scan
     @printf("  D_max = %2d: E/L = %.10f, S(L/2) = %.6f, c = %.4f, bonds ≤ %d\n", s.D, s.E, s.S_mid, s.c, s.bond)
 end
+
+# 3. Implicit refinement at the largest L: explicit ground state at cap 8, then implicit steps with Δτ = 1 at D_max
+ψ8, info8 = ite_groundstate(L_scan, 8)
+alg_impl = DisorderKit.Groundstate_FiniteImplicitITE(; maxD = D_max, maxiter = 20, convtol = convtol)
+t_impl = @elapsed ψi, _, info_i = DisorderKit.groundstate(ψ8, Hs, 1.0, alg_impl)
+@printf("\nImplicit at L = %d: E/L = %.10f (explicit, cap 8)  %.10f (implicit, cap %d, %d steps, %.1f s)  %.10f (DMRG),  ΔE = %.1e\n",
+        L_scan, info8.Es[end], info_i.Es[end], D_max, length(info_i.Es), t_impl, results[end].E_dmrg, info_i.Es[end] - results[end].E_dmrg)
 
 # Figure: S(l) against the chord log for every L, S(L/2) against ln L, and c against D_max
 set_theme!(theme_latexfonts())
