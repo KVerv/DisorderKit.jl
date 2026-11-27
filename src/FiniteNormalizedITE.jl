@@ -62,6 +62,8 @@ struct Groundstate_FiniteNormalizedITE <: AbstractAlgorithm
     verbosity::Int
     timer_output::TimerOutput
     finalizer::Finalizer
+    checkpoint_file::Union{Nothing, String}   # save_state of ψ every checkpoint_every steps and at the end (nothing: none)
+    checkpoint_every::Int
 
     # maxD: a single cap, or a stage schedule such as [100 => 8, 200 => 16, 200 => 32]
     function Groundstate_FiniteNormalizedITE(; maxD::Union{Int, Vector{Pair{Int, Int}}} = 16, order::Int = 4,
@@ -75,14 +77,17 @@ struct Groundstate_FiniteNormalizedITE <: AbstractAlgorithm
                                              src_checkpoint_interval::Int = 16, round_tol::Float64 = 1e-10, mpo_compress_tol::Float64 = 1e-12, n_assess::Int = 128,
                                              post_warn::Float64 = 1e-3, seed::Int = 20266001, convtol::Float64 = 1e-8, maxiter::Int = 100,
                                              verbosity::Int = 0, timer_output::TimerOutput = TimerOutput(),
-                                             finalizer::Finalizer = Finalizer(Float64, energy_density))
+                                             finalizer::Finalizer = Finalizer(Float64, energy_density),
+                                             checkpoint_file::Union{Nothing, String} = nothing, checkpoint_every::Int = 10)
+        checkpoint_every >= 1 || throw(ArgumentError("checkpoint_every should be positive"))
         schedule = maxD isa Int ? [1 => maxD] : maxD
         (!isempty(schedule) && all(s -> s.first >= 1 && s.second >= 1, schedule)) || throw(ArgumentError("invalid cap schedule"))
         normalization in (:direct, :partition) || throw(ArgumentError("normalization should be :direct or :partition"))
         all(>(0), (cross_width_ratio, filter_rank_ratio, src_sketch_ratio)) || throw(ArgumentError("cap ratios should be positive"))
         return new(schedule, order, normalization, partition_rtol, cross_width_ratio, cross_width, cross_cycles, filter_rank_ratio,
                    filter_max_rank, filter_tail_tol, src_rtol, src_sketch_ratio, src_oversampling, src_sketch_cap, src_rank_threshold, src_sketch_strategy,
-                   src_loo_strategy, src_prefix_storage, src_checkpoint_interval, round_tol, mpo_compress_tol, n_assess, post_warn, seed, convtol, maxiter, verbosity, timer_output, finalizer)
+                   src_loo_strategy, src_prefix_storage, src_checkpoint_interval, round_tol, mpo_compress_tol, n_assess, post_warn, seed, convtol, maxiter, verbosity, timer_output, finalizer,
+                   checkpoint_file, checkpoint_every)
     end
 end
 
@@ -236,6 +241,8 @@ function groundstate(ψ0::FiniteDisorderMPS, Hs::DisorderMPOHam, dτ::Float64, a
 
         (alg.verbosity > 0) && (@info(crayon"cyan"("Finalize")))
         @timeit to "finalizer" push!(data, alg.finalizer.f!(ψ, Hs))
+        last = ϵ_conv <= alg.convtol || ix + 1 > alg.maxiter
+        @timeit to "checkpoint" write_checkpoint(alg.checkpoint_file, alg.checkpoint_every, ψ, ix, last; E, dτ, cap)
     end
     return ψ, data, info
 end

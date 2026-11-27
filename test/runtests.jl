@@ -1,5 +1,5 @@
 using Test, TensorKit, DisorderKit, LinearAlgebra, Random, StatsBase
-import MPSKit
+import MPSKit, JLD2
 
 # ---- Dense reference: the conditional state ψ_w as a vector (site 1 fastest) and on-site operators on the full space
 
@@ -440,6 +440,36 @@ all_words(ψ) = [collect(w) for w in Iterators.product(eachindex.(ψ.ps)...)]
         @test abs(info.Es[end] - ff.E) < 5e-5 < abs(iw.Es[end] - ff.E)
         @test info.residual_rms[end] < 0.02
         @test maximum(maximum, info.bond_dimensions) <= 16
+    end
+
+    @testset "checkpoints" begin
+        dir = mktempdir()
+        file = joinpath(dir, "state.jld2")
+        Hf = DisorderKit.golden_chain([1.0, 0.5])
+        ψf = DisorderKit.FiniteDisorderMPS(MPSKit.FiniteMPS(randn, ComplexF64, 4, space(Hf.Ds[1], 1), Vect[FibonacciAnyon](:I => 2, :τ => 2)),
+                                           Hf, [0.3, 0.7])
+        # Exact round trip for every sector type, with metadata
+        for ψ in (ψm, ψu, ψf)
+            DisorderKit.save_state(file, ψ; step = 7, E = -0.25)
+            φ, meta = DisorderKit.load_state(file)
+            @test all(i -> φ[i] == ψ[i], 1:length(ψ)) && φ.ps == ψ.ps && φ.sectors == ψ.sectors
+            @test meta == (step = 7, E = -0.25)
+        end
+        JLD2.jldsave(joinpath(dir, "other.jld2"); x = 1)
+        @test_throws ArgumentError DisorderKit.load_state(joinpath(dir, "other.jld2"))
+        # Both algorithms write a checkpoint every checkpoint_every steps and at the last step; a run resumes from it
+        Hs = DisorderKit.random_transverse_field_ising([1.0, 0.5], [1.0, 0.5])
+        explicit = DisorderKit.Groundstate_FiniteNormalizedITE(; maxD = 8, maxiter = 3, convtol = 0.0, checkpoint_file = file,
+                                                               checkpoint_every = 2)
+        ψ, _, info = DisorderKit.groundstate(DisorderKit.plus_state(Hs, fill(0.25, 4), 4), Hs, 0.05, explicit)
+        φ, meta = DisorderKit.load_state(file)
+        @test meta.step == 3 && meta.E == info.Es[end] && meta.cap == 8
+        @test all(i -> φ[i] == ψ[i], 1:4)
+        implicit = DisorderKit.Groundstate_FiniteImplicitITE(; maxD = 8, maxiter = 2, convtol = 0.0, checkpoint_file = file)
+        ψ, _, info = DisorderKit.groundstate(φ, Hs, 0.5, implicit)
+        φ, meta = DisorderKit.load_state(file)
+        @test meta.step == 2 && meta.E == info.Es[end] && all(i -> φ[i] == ψ[i], 1:4)
+        @test !isfile(file * ".tmp")
     end
 
     @testset "normalization filter: direct and partition, powers" begin

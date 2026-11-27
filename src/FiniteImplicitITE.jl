@@ -1,4 +1,6 @@
-# The linear solve of one implicit imaginary time step (port of disorder_itebd's linear_step in implicit_linear_step.py).
+# Implicit imaginary time evolution (port of disorder_itebd's implicit_linear_step.py): the linear solve of one step
+# (linear_sweeps, implicit_linear_step), the variational norm reset and the full step (implicit_step), per-word linear
+# residuals, and the ground-state algorithm Groundstate_FiniteImplicitITE.
 # For every disorder word u the step solves
 #   M₊(u) x(u) = M₋(u) y(u),   M₊ = I + θ dτ G,   M₋ = I - (1-θ) dτ G,   G(u) = H₁(u) - Re E_res(u)
 # (H₁ and E_res from normalized_shift_and_energy, ImplicitEnergy.jl), with K± = I ± c H₁ as Hamiltonian-type MPOs:
@@ -430,6 +432,8 @@ struct Groundstate_FiniteImplicitITE <: AbstractAlgorithm
     verbosity::Int
     timer_output::TimerOutput
     finalizer::Finalizer
+    checkpoint_file::Union{Nothing, String}   # save_state of ψ every checkpoint_every steps and at the end (nothing: none)
+    checkpoint_every::Int
 
     function Groundstate_FiniteImplicitITE(; maxD::Union{Int, Vector{Pair{Int, Int}}} = 16, θ::Real = 0.5, sweeps::Int = 2,
                                            energy_rank_ratio::Real = 0.5, energy_rank::Union{Nothing, Int} = nothing,
@@ -440,7 +444,9 @@ struct Groundstate_FiniteImplicitITE <: AbstractAlgorithm
                                            norm_reset_threshold::Union{Nothing, Real} = 0.005, norm_reset_sweeps::Int = 2,
                                            n_assess::Int = 128, seed::Int = 20266002, convtol::Real = 1e-8, maxiter::Int = 100,
                                            verbosity::Int = 0, timer_output::TimerOutput = TimerOutput(),
-                                           finalizer::Finalizer = Finalizer(Float64, energy_density))
+                                           finalizer::Finalizer = Finalizer(Float64, energy_density),
+                                           checkpoint_file::Union{Nothing, String} = nothing, checkpoint_every::Int = 10)
+        checkpoint_every >= 1 || throw(ArgumentError("checkpoint_every should be positive"))
         schedule = maxD isa Int ? [1 => maxD] : maxD
         (!isempty(schedule) && all(s -> s.first >= 1 && s.second >= 1, schedule)) || throw(ArgumentError("invalid cap schedule"))
         0 <= θ <= 1 || throw(ArgumentError("θ should be in [0, 1]"))
@@ -449,7 +455,8 @@ struct Groundstate_FiniteImplicitITE <: AbstractAlgorithm
         isnothing(energy_rank) || energy_rank >= 0 || throw(ArgumentError("energy_rank should be nonnegative"))
         return new(schedule, θ, sweeps, energy_rank_ratio, energy_rank, filter_rank_ratio, filter_max_rank, cross_width_ratio, cross_width,
                    cross_cycles, filter_tail_tol, max_phase, filter_cap, krylov_tol, krylov_maxiter, norm_reset_threshold,
-                   norm_reset_sweeps, n_assess, seed, convtol, maxiter, verbosity, timer_output, finalizer)
+                   norm_reset_sweeps, n_assess, seed, convtol, maxiter, verbosity, timer_output, finalizer, checkpoint_file,
+                   checkpoint_every)
     end
 end
 
@@ -548,6 +555,8 @@ function groundstate(ψ0::FiniteDisorderMPS, Hs::DisorderMPOHam, dτ::Float64, a
         push!(info.residual_max, rmax)
 
         @timeit to "finalizer" push!(data, alg.finalizer.f!(ψ, Hs))
+        last = ϵ_conv <= alg.convtol || ix + 1 > alg.maxiter
+        @timeit to "checkpoint" write_checkpoint(alg.checkpoint_file, alg.checkpoint_every, ψ, ix, last; E, dτ, cap)
     end
     return ψ, data, info
 end
