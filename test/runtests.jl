@@ -403,6 +403,45 @@ all_words(ψ) = [collect(w) for w in Iterators.product(eachindex.(ψ.ps)...)]
         @test DisorderKit.energy(φ, Hf) < DisorderKit.energy(ψf, Hf)
     end
 
+    @testset "implicit ITE: ground state" begin
+        # Rank settings relative to the cap (disorder_itebd ImplicitEnergyPolicy) and explicit overrides
+        @test DisorderKit.stage_sizes(DisorderKit.Groundstate_FiniteImplicitITE(), 16) == (8, 8, 16)
+        @test DisorderKit.stage_sizes(DisorderKit.Groundstate_FiniteImplicitITE(; energy_rank = 0, filter_rank_ratio = 1.0), 16) == (0, 16, 32)
+        @test DisorderKit.stage_sizes(DisorderKit.Groundstate_FiniteImplicitITE(; filter_max_rank = 4, cross_width = 12), 16) == (8, 4, 12)
+        # Per-word linear residuals: ~0 for the full-rank solve, not for a truncated one
+        perturbed(ψi, rng) = DisorderKit.FiniteDisorderMPS([[A + 0.3 * randn(rng, ComplexF64, space(A)) for A in ψi[i]] for i in 1:length(ψi)],
+                                                           ψi.ps, ψi.sectors)
+        Random.seed!(1)
+        Hs = DisorderKit.random_transverse_field_ising([1.0, 0.5], [1.0, 0.5])
+        ψt = perturbed(DisorderKit.FiniteDisorderMPS(Hs, fill(0.25, 4), 4, 2, 4), Xoshiro(2))
+        J = DisorderKit.FiniteJordanMPO(Hs, ψt.sectors)
+        _, E, einfo = DisorderKit.normalized_shift_and_energy(ψt, J; energy_rank = 4, filter_max_rank = 64, cross_width = 64, rng = Xoshiro(1))
+        words = [collect(Tuple(I)) for I in CartesianIndices(Tuple(length.(ψt.ps)))][:]
+        residuals(maxD) = DisorderKit.word_linear_residuals(first(DisorderKit.implicit_linear_step(ψt, J, einfo.shift, E; dτ = 0.5, maxD,
+                                                                                                   krylov_tol = 1e-13, krylov_maxiter = 400)),
+                                                            ψt, J, einfo.shift, E, words; θ = 0.5, dτ = 0.5)
+        @test maximum(residuals(64)) < 1e-10
+        @test median(residuals(3)) > 1e-3
+
+        # Random transverse-field Ising chain, L = 8: a short explicit warm-up, then implicit steps with dτ = 1 against the
+        # exact free-fermion solution (the reset threshold below the default keeps the Z-weighted energy unbiased)
+        W = 0.8
+        Js, hs, ps = [1.0, exp(-2W)], [1.0, exp(-2W)], fill(0.25, 4)
+        H = DisorderKit.random_transverse_field_ising(Js, hs)
+        Lr = 8
+        ff = DisorderKit.sample_RTFIM(Lr, Js, hs; ps, n_samples = 10^5)
+        @test ff.exact
+        ψw, _, iw = DisorderKit.groundstate(DisorderKit.plus_state(H, ps, Lr), H, 0.1,
+                                            DisorderKit.Groundstate_FiniteNormalizedITE(; maxD = 8, maxiter = 30, convtol = 0.0))
+        alg = DisorderKit.Groundstate_FiniteImplicitITE(; maxD = 16, maxiter = 15, convtol = 0.0, norm_reset_threshold = 0.005)
+        ψ, data, info = DisorderKit.groundstate(ψw, H, 1.0, alg)
+        @test length(info.Es) == length(data) == 15
+        @test sum(info.linear_misses) == 0
+        @test abs(info.Es[end] - ff.E) < 5e-5 < abs(iw.Es[end] - ff.E)
+        @test info.residual_rms[end] < 0.02
+        @test maximum(maximum, info.bond_dimensions) <= 16
+    end
+
     @testset "normalization filter: direct and partition, powers" begin
         # L = 4: every cut has at most 16 partial words on either side, so a cross of width 16 enumerates all words and the
         # filter |Z(w)|^power is exact (up to the partition compression for :partition)

@@ -319,8 +319,8 @@ rms_log_norm(ψ::FiniteDisorderMPS, words) = sqrt(sum(abs2, normalization_residu
 #      Z^(-1/2) of x (inverse_norm_filter, power -½, same filter settings) and the variational fit of f ⊙ x at maxD
 #      (norm_reset_sweeps sweeps).
 # The stages draw from their own random streams (seeded from rng). Returns (FiniteDisorderMPS, info) with info the
-# EnergyShift, the residual energy stage infos, the per-sweep linear stats, the RMS log norms before and after the reset
-# (nothing without words), whether the reset ran and its filter info
+# EnergyShift, the residual energy stage infos and bond dimensions of E_res, the per-sweep linear stats, the RMS log
+# norms before and after the reset (nothing without words), whether the reset ran and its filter info
 function implicit_step(ψ::FiniteDisorderMPS, J::FiniteJordanMPO; dτ::Real, θ::Real = 0.5, maxD::Int, sweeps::Int = 2,
                        energy_rank::Int, filter_max_rank::Int = max(energy_rank, 1), cross_width::Int = 2 * filter_max_rank,
                        cross_cycles::Int = 3, filter_tail_tol::Real = 1e-6, max_phase::Real = 0.5, filter_cap = nothing,
@@ -347,9 +347,206 @@ function implicit_step(ψ::FiniteDisorderMPS, J::FiniteJordanMPO; dτ::Real, θ:
         φ = check_finite(unweighted_state(z, φ), "norm reset")
         post = rms_log_norm(φ, words)
     end
-    info = (shift = einfo.shift, energy = einfo, linear = stats, rms_log_norm = rms, reset = reset, post_reset_rms_log_norm = post,
-            reset_filter = finfo)
+    info = (shift = einfo.shift, energy = einfo, energy_ranks = isnothing(E) ? Int[] : bond_dimensions(E), linear = stats,
+            rms_log_norm = rms, reset = reset, post_reset_rms_log_norm = post, reset_filter = finfo)
     return φ, info
 end
 
 implicit_step(ψ::FiniteDisorderMPS, Hs::DisorderMPOHam; kwargs...) = implicit_step(ψ, FiniteJordanMPO(Hs, ψ.sectors); kwargs...)
+
+#==========================================================================================
+ Per-word linear residuals (diagnostic)
+==========================================================================================#
+
+# ‖M₊(u) x(u) - M₋(u) y(u)‖ / ‖M₋(u) y(u)‖ for every word u, with M₊ = K₊ - θ dτ Re E(u), M₋ = K₋ + (1-θ) dτ Re E(u) the
+# Hamiltonian-type MPOs of the step (the scalar Re E(u) spread over the identity slot of every site). The amplitudes of the
+# two-term sum MPS are propagated by QR (the carry v = [v₊ v₋] of the stacked left parts), so the residual is not obtained
+# from a cancelling difference of squared norms. x, y unweighted states, J and shift as in implicit_linear_step
+function word_linear_residuals(x::FiniteDisorderMPS, y::FiniteDisorderMPS, J::FiniteJordanMPO, shift::EnergyShift,
+                               E::Union{Nothing, FiniteDisorderFilter}, words; θ::Real, dτ::Real)
+    L = length(x)
+    map(words) do w
+        e = isnothing(E) ? 0.0 : real(scalar_value(E, w))
+        Wp(i) = site_tensor(J, i, w[i]; coefficient = θ * dτ, identity = (1 - θ * dτ * e) / L, shift = shift.epsilon[i][w[i]])
+        Wm(i) = site_tensor(J, i, w[i]; coefficient = -(1 - θ) * dτ, identity = (1 + (1 - θ) * dτ * e) / L, shift = shift.epsilon[i][w[i]])
+        step(v, A, W) = @plansor X[-1 -2; -3 -4] := v[-1; 1 2] * A[1 3; -3] * W[2 -2; 3 -4]   # k ⊗ s ← b ⊗ j
+        start(A, W) = ones(ComplexF64, oneunit(space(A, 1)) ← space(A, 1) ⊗ space(W, 1))
+        vp, vm, vb = start(x[1, w[1]], Wp(1)), start(y[1, w[1]], Wm(1)), start(y[1, w[1]], Wm(1))
+        lv, lb = 0.0, 0.0                                       # log scales of the residual carry and the denominator carry
+        for i in 1:L-1
+            Xp, Xm = step(vp, x[i, w[i]], Wp(i)), -step(vm, y[i, w[i]], Wm(i))
+            Fp, Fm = domain(Xp), domain(Xm)
+            ip, iq = isomorphism(fuse(Fp), Fp), isomorphism(fuse(Fm), Fm)
+            Pp = catdomain(id(ComplexF64, fuse(Fp)), zeros(ComplexF64, fuse(Fp) ← fuse(Fm)))   # projections of the direct sum
+            Pm = catdomain(zeros(ComplexF64, fuse(Fm) ← fuse(Fp)), id(ComplexF64, fuse(Fm)))
+            _, R = left_orth(catdomain(Xp * ip', Xm * iq'))
+            m = LinearAlgebra.norm(R, Inf)
+            m == 0 && return 0.0
+            R, lv = R / m, lv + log(m)
+            vp, vm = R * Pp' * ip, R * Pm' * iq
+            _, vb = left_orth(step(vb, y[i, w[i]], Wm(i)))
+            mb = LinearAlgebra.norm(vb, Inf)
+            vb, lb = vb / mb, lb + log(mb)
+        end
+        r = step(vp, x[L, w[L]], Wp(L)) + step(vm, y[L, w[L]], Wm(L))    # the last site adds the two terms (vm carries the sign)
+        b = step(vb, y[L, w[L]], Wm(L))
+        LinearAlgebra.norm(r) / LinearAlgebra.norm(b) * exp(lv - lb)
+    end
+end
+
+#==========================================================================================
+ The algorithm
+==========================================================================================#
+
+# Ground state by implicit (θ-scheme) imaginary time steps, implicit_step per step. Rank settings follow disorder_itebd's
+# ImplicitEnergyPolicy relative to the bond dimension cap D_max of the step: residual energy rank round(energy_rank_ratio D_max),
+# inverse-norm filter rank round(filter_rank_ratio D_max) (default the energy ratio), cross width
+# round(cross_width_ratio D_max) (default twice the filter ratio); explicit values override the ratios.
+# The implicit step needs a reasonably normalized start (e.g. a short explicit Groundstate_FiniteNormalizedITE run): the
+# inverse-norm filters fail closed (DomainError) when Z(u) varies too much for their rank
+struct Groundstate_FiniteImplicitITE <: AbstractAlgorithm
+    maxD::Vector{Pair{Int, Int}}        # stage schedule (number of steps => cap D_max), the last cap is kept afterwards
+    θ::Float64                          # 0.5: Crank-Nicolson, 1: backward Euler
+    sweeps::Int                         # two-site sweeps of the linear solve
+    energy_rank_ratio::Float64
+    energy_rank::Union{Nothing, Int}    # 0: one-site shift only
+    filter_rank_ratio::Union{Nothing, Float64}
+    filter_max_rank::Union{Nothing, Int}
+    cross_width_ratio::Union{Nothing, Float64}
+    cross_width::Union{Nothing, Int}
+    cross_cycles::Int
+    filter_tail_tol::Float64
+    max_phase::Float64
+    filter_cap::Union{Nothing, Float64} # soft cap of |log Z| in the inverse-norm filters (soft_cap)
+    krylov_tol::Float64
+    krylov_maxiter::Int
+    norm_reset_threshold::Union{Nothing, Float64}   # RMS log Z(u) over the assessment words above which the norm is reset
+    norm_reset_sweeps::Int
+    n_assess::Int
+    seed::Int
+    convtol::Float64
+    maxiter::Int
+    verbosity::Int
+    timer_output::TimerOutput
+    finalizer::Finalizer
+
+    function Groundstate_FiniteImplicitITE(; maxD::Union{Int, Vector{Pair{Int, Int}}} = 16, θ::Real = 0.5, sweeps::Int = 2,
+                                           energy_rank_ratio::Real = 0.5, energy_rank::Union{Nothing, Int} = nothing,
+                                           filter_rank_ratio::Union{Nothing, Real} = nothing, filter_max_rank::Union{Nothing, Int} = nothing,
+                                           cross_width_ratio::Union{Nothing, Real} = nothing, cross_width::Union{Nothing, Int} = nothing,
+                                           cross_cycles::Int = 3, filter_tail_tol::Real = 1e-6, max_phase::Real = 0.5,
+                                           filter_cap::Union{Nothing, Real} = nothing, krylov_tol::Real = 1e-10, krylov_maxiter::Int = 25,
+                                           norm_reset_threshold::Union{Nothing, Real} = 0.02, norm_reset_sweeps::Int = 2,
+                                           n_assess::Int = 128, seed::Int = 20266002, convtol::Real = 1e-8, maxiter::Int = 100,
+                                           verbosity::Int = 0, timer_output::TimerOutput = TimerOutput(),
+                                           finalizer::Finalizer = Finalizer(Float64, energy_density))
+        schedule = maxD isa Int ? [1 => maxD] : maxD
+        (!isempty(schedule) && all(s -> s.first >= 1 && s.second >= 1, schedule)) || throw(ArgumentError("invalid cap schedule"))
+        0 <= θ <= 1 || throw(ArgumentError("θ should be in [0, 1]"))
+        energy_rank_ratio > 0 && all(r -> isnothing(r) || r > 0, (filter_rank_ratio, cross_width_ratio)) ||
+            throw(ArgumentError("rank ratios should be positive"))
+        isnothing(energy_rank) || energy_rank >= 0 || throw(ArgumentError("energy_rank should be nonnegative"))
+        return new(schedule, θ, sweeps, energy_rank_ratio, energy_rank, filter_rank_ratio, filter_max_rank, cross_width_ratio, cross_width,
+                   cross_cycles, filter_tail_tol, max_phase, filter_cap, krylov_tol, krylov_maxiter, norm_reset_threshold,
+                   norm_reset_sweeps, n_assess, seed, convtol, maxiter, verbosity, timer_output, finalizer)
+    end
+end
+
+function cap_at(alg::Groundstate_FiniteImplicitITE, ix::Int)
+    last = 0
+    for (steps, cap) in alg.maxD
+        last += steps
+        ix <= last && return cap
+    end
+    return alg.maxD[end].second
+end
+
+# (residual energy rank, inverse-norm filter rank, cross width) of a step with cap D_max
+function stage_sizes(alg::Groundstate_FiniteImplicitITE, cap::Int)
+    filter_ratio = something(alg.filter_rank_ratio, alg.energy_rank_ratio)
+    width_ratio = something(alg.cross_width_ratio, 2 * filter_ratio)
+    energy_rank = something(alg.energy_rank, max(1, round(Int, alg.energy_rank_ratio * cap)))
+    filter_rank = something(alg.filter_max_rank, max(1, round(Int, filter_ratio * cap)))
+    width = something(alg.cross_width, max(1, round(Int, width_ratio * cap)))
+    return energy_rank, filter_rank, width
+end
+
+# Per step diagnostics of Groundstate_FiniteImplicitITE
+struct FiniteImplicitITEInfo
+    Es::Vector{Float64}                     # energy density
+    ϵsconv::Vector{Float64}                 # |ΔE|/dτ
+    caps::Vector{Int}                       # cap of the step
+    energy_ranks::Vector{Vector{Int}}       # bond dimensions of the residual energy (empty: shift only)
+    filter_ranks::Vector{Vector{Int}}       # bond dimensions of the inverse-norm filter of the residual energy
+    filter_tail_tol::Vector{Float64}        # accepted tail tolerance of that filter (NaN: shift only)
+    linear_misses::Vector{Int}              # local solves that missed krylov_tol (all sweeps)
+    linear_fallbacks::Vector{Int}           # local solves that needed the GMRES fallback
+    linear_residual_max::Vector{Float64}    # largest relative local residual
+    discarded_max::Vector{Float64}          # largest relative discarded weight of the splits
+    bond_dimensions::Vector{Vector{Int}}    # bond dimensions of ψ
+    pre_reset_rms::Vector{Float64}          # RMS of log Z(u) over the assessment words after the linear solve
+    reset::Vector{Bool}                     # the norm reset ran
+    residual_rms::Vector{Float64}           # RMS of log Z(u) of the new ψ over the assessment words
+    residual_max::Vector{Float64}           # maximal |log Z(u)| of the new ψ over the assessment words
+end
+
+FiniteImplicitITEInfo() = FiniteImplicitITEInfo(Float64[], Float64[], Int[], Vector{Int}[], Vector{Int}[], Float64[], Int[], Int[],
+                                                Float64[], Float64[], Vector{Int}[], Float64[], Bool[], Float64[], Float64[])
+
+function groundstate(ψ0::FiniteDisorderMPS, Hs::DisorderMPOHam, dτ::Float64, alg::Groundstate_FiniteImplicitITE)
+    data = Vector{alg.finalizer.E}()
+    info = FiniteImplicitITEInfo()
+    L = length(ψ0)
+    to = alg.timer_output
+    J = FiniteJordanMPO(Hs, ψ0.sectors)
+
+    ψ = ψ0
+    ix = 0
+    ϵ_conv = 1.0
+    @timeit to "energy_density" Eprev = energy_density(ψ, Hs)
+    while (ϵ_conv > alg.convtol) && (ix+1 <= alg.maxiter)
+        ix += 1
+        cap = cap_at(alg, ix)
+        energy_rank, filter_rank, width = stage_sizes(alg, cap)
+        (alg.verbosity > 0) && (@info "Iteration $ix, cap = $cap")
+        rng(role) = Xoshiro(hash((alg.seed, L, ix, role)))   # independent random streams for every role and step
+
+        words = assessment_words(ψ.ps, alg.n_assess; rng = rng(:words))
+        @timeit to "implicit_step" ψ, sinfo = implicit_step(ψ, J; dτ = dτ, θ = alg.θ, maxD = cap, sweeps = alg.sweeps,
+                                                            energy_rank = energy_rank, filter_max_rank = filter_rank, cross_width = width,
+                                                            cross_cycles = alg.cross_cycles, filter_tail_tol = alg.filter_tail_tol,
+                                                            max_phase = alg.max_phase, filter_cap = alg.filter_cap,
+                                                            krylov_tol = alg.krylov_tol, krylov_maxiter = alg.krylov_maxiter, words = words,
+                                                            norm_reset_threshold = alg.norm_reset_threshold,
+                                                            norm_reset_sweeps = alg.norm_reset_sweeps, rng = rng(:step), to = to)
+        @timeit to "assess_normalization" residuals = normalization_residuals(ψ, words)
+        rms, rmax = sqrt(mean(abs2, residuals)), maximum(abs, residuals)
+        stats = sinfo.linear
+        (alg.verbosity > 1) && (@info(crayon"magenta"("Linear solve: misses = $(sum(s -> s.misses, stats)), residual max = $(maximum(s -> s.residual_max, stats)); norm reset = $(sinfo.reset), RMS log Z = $(rms)")))
+
+        @timeit to "energy_density" E = energy_density(ψ, Hs)
+        ϵ_conv = abs(Eprev - E)/dτ
+        Eprev = E
+        (alg.verbosity > 0) && (@info(crayon"light_blue"("Convergence error: (E, dE) = ($(E), $(ϵ_conv))")))
+
+        finfo = sinfo.energy.filter
+        push!(info.Es, E)
+        push!(info.ϵsconv, ϵ_conv)
+        push!(info.caps, cap)
+        push!(info.energy_ranks, sinfo.energy_ranks)
+        push!(info.filter_ranks, isnothing(finfo) ? Int[] : finfo.filter_ranks)
+        push!(info.filter_tail_tol, isnothing(finfo) ? NaN : finfo.tail_tol)
+        push!(info.linear_misses, sum(s -> s.misses, stats))
+        push!(info.linear_fallbacks, sum(s -> s.fallbacks, stats))
+        push!(info.linear_residual_max, maximum(s -> s.residual_max, stats))
+        push!(info.discarded_max, maximum(s -> s.discarded_max, stats))
+        push!(info.bond_dimensions, bond_dimensions(ψ))
+        push!(info.pre_reset_rms, sinfo.rms_log_norm)
+        push!(info.reset, sinfo.reset)
+        push!(info.residual_rms, rms)
+        push!(info.residual_max, rmax)
+
+        @timeit to "finalizer" push!(data, alg.finalizer.f!(ψ, Hs))
+    end
+    return ψ, data, info
+end
