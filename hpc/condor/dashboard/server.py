@@ -789,7 +789,7 @@ class Dashboard:
         script = m["scripts"].get("submit" if action in ("preview", "recompute_point") else action)
         if action in ("submit", "preview"):
             values = self._values(model, tag, params, "submit")
-            maxiter, convtol = int(values.get("MAXITER", 30)), float(values.get("CONVTOL", 1e-9))
+            maxiter, convtol = int(values.get("MAXITER", 30)), float(values.get("CONVTOL", 1e-7))
             st = self.status(model, tag, fresh=True)
             known = {(p["x"], p["y"]): p for p in st["points"]}
             grid = self._grid(model, params) or list(known)

@@ -20,7 +20,7 @@ The tag names the fixed settings, e.g. `L-a_tw5.0_dtw0.05_Dw8_dt1.0_D16` (warm-u
 A single point without condor, from the repo root:
 
     export TAG=L-a_tw5.0_dtw0.05_Dw8_dt1.0_D16 DATA_DIR=data TAU_WARM=5.0 DTAU_WARM=0.05 D_WARM=8 DTAU=1.0 MAXD=16 \
-           MAXITER=30 CONVTOL=1e-9 N_SAMPLES=1000
+           MAXITER=30 CONVTOL=1e-7 N_SAMPLES=1000
     julia --project=. hpc/RandomGoldenChain_HybridITE.jl 24 0.5000
     julia --project=. hpc/observables_RandomGoldenChain_HybridITE.jl 24 0.5000
     julia --project=examples hpc/plot_RandomGoldenChain_HybridITE.jl $TAG

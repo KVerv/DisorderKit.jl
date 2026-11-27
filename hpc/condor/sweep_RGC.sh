@@ -36,7 +36,7 @@ export D_WARM="${D_WARM:-8}"
 export DTAU="${DTAU:-1.0}"
 export MAXD="${MAXD:-16}"
 export MAXITER="${MAXITER:-30}"
-export CONVTOL="${CONVTOL:-1e-9}"
+export CONVTOL="${CONVTOL:-1e-7}"
 export SEED="${SEED:-20266001}"
 export DATA_DIR=data
 [ "${FORCE:-0}" = "1" ] && RESUME=0
