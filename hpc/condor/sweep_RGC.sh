@@ -12,7 +12,8 @@
 #   SEED=12345 ...                  seed of the random start and the compressions (default 20266001)
 #
 # L is an integer, a is formatted %.4f in the file names. The fixed parameters are TAU_WARM, DTAU_WARM, D_WARM (the
-# explicit warm-up), DTAU, MAXD (the implicit steps), MAXITER, CONVTOL; TAG names the sweep (the dashboard builds it
+# explicit warm-up), DTAU, MAXD, FILTER_CAP (the implicit steps; FILTER_CAP empty: no soft cap of log Z), MAXITER, CONVTOL;
+# TAG names the sweep (the dashboard builds it
 # from them, so that one place defines it).
 #
 # Files (no shared filesystem: the job gets Project.toml, Manifest.toml, src/ and the scripts, and its files are
@@ -35,6 +36,7 @@ export DTAU_WARM="${DTAU_WARM:-0.05}"
 export D_WARM="${D_WARM:-8}"
 export DTAU="${DTAU:-1.0}"
 export MAXD="${MAXD:-16}"
+export FILTER_CAP="${FILTER_CAP-1.0}"   # set but empty (FILTER_CAP=): no cap
 export MAXITER="${MAXITER:-30}"
 export CONVTOL="${CONVTOL:-1e-7}"
 export SEED="${SEED:-20266001}"
@@ -133,7 +135,7 @@ UG_NAME = $UG_NAME
 executable          = hpc/condor/run_julia.sh
 transfer_executable = TRUE
 arguments           = "$script \$(x) \$(y) :: --threads=$OBS_THREADS $obsscript \$(x) \$(y)"
-environment         = "HOME=/tmp/\$(UG_NAME) JULIA_THREADS=$JULIA_THREADS BLAS_THREADS=$BLAS_THREADS TAG=$TAG TAU_WARM=$TAU_WARM DTAU_WARM=$DTAU_WARM D_WARM=$D_WARM DTAU=$DTAU MAXD=$MAXD MAXITER=$MAXITER CONVTOL=$CONVTOL SEED=$SEED RESUME=$RESUME DATA_DIR=$DATA_DIR N_SAMPLES=$N_SAMPLES OBS_VERSION=$OBS_VERSION"
+environment         = "HOME=/tmp/\$(UG_NAME) JULIA_THREADS=$JULIA_THREADS BLAS_THREADS=$BLAS_THREADS TAG=$TAG TAU_WARM=$TAU_WARM DTAU_WARM=$DTAU_WARM D_WARM=$D_WARM DTAU=$DTAU MAXD=$MAXD FILTER_CAP=$FILTER_CAP MAXITER=$MAXITER CONVTOL=$CONVTOL SEED=$SEED RESUME=$RESUME DATA_DIR=$DATA_DIR N_SAMPLES=$N_SAMPLES OBS_VERSION=$OBS_VERSION"
 
 should_transfer_files   = TRUE
 preserve_relative_paths = TRUE

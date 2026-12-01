@@ -262,8 +262,9 @@ html:not(.models-ready) .m-only { display: none; }   /* until applyModel shows t
           <label title="Bond cap of the explicit warm-up">D_WARM <input type="text" id="D_WARM" value="8"></label>
           <label title="Step of the implicit (Crank-Nicolson) stage">DTAU <input type="text" id="DTAU" value="1.0"></label>
           <label title="Bond cap of the implicit stage">MAXD <input type="text" id="MAXD" value="16"></label>
+          <label title="Soft cap c of |log Z(u)| in the inverse-norm filters of the implicit steps, c·tanh(log Z/c); empty: no cap">FILTER_CAP <input type="text" id="FILTER_CAP" value="1.0" placeholder="none"></label>
         </div>
-        <p class="hint">Hybrid ITE as in examples/GoldenChain.jl: explicit normalized steps of DTAU_WARM up to τ = TAU_WARM at cap D_WARM from a random start, then implicit steps of DTAU at cap MAXD. Values are used verbatim in the run tag (write 1.0, not 1, to match earlier runs).</p></details>
+        <p class="hint">Hybrid ITE as in examples/GoldenChain.jl: explicit normalized steps of DTAU_WARM up to τ = TAU_WARM at cap D_WARM from a random start, then implicit steps of DTAU at cap MAXD. FILTER_CAP soft-caps log Z(u) in the inverse-norm filters (needed with disorder at larger L, where the uncapped filter fails). Values are used verbatim in the run tag (write 1.0, not 1, to match earlier runs).</p></details>
       <details><summary>Convergence</summary>
         <div class="fields">
           <label title="Maximal number of implicit steps (in total over resumed runs)">MAXITER <input type="text" id="MAXITER" value="30"></label>
@@ -313,12 +314,12 @@ const OBS_LABEL = { done: "computed", outdated: "outdated (other script version)
   held: "held", failed: "failed", none: "not computed" };
 // The model (the server's MODELS has its scripts). observables: [CSV column, label, error column, log scale]
 const MODELS = {
-  RGC: { name: "random golden chain", params: ["TAU_WARM", "DTAU_WARM", "D_WARM", "DTAU", "MAXD"],
+  RGC: { name: "random golden chain", params: ["TAU_WARM", "DTAU_WARM", "D_WARM", "DTAU", "MAXD", "FILTER_CAP"],
     grid: ["LS", "AS"], plot: true, axisLabel: { L: "L", a: "a" },
     observables: [["S_mid", "S̄(L/2)  (middle-bond entanglement entropy)", "S_mid_err"], ["E", "E/L  (energy density)"],
       ["eps_conv", "ϵ_conv  (convergence error)", null, true], ["nsteps", "implicit steps"]] },
 };
-const FIELDS = ["LS", "AS", "TAU_WARM", "DTAU_WARM", "D_WARM", "DTAU", "MAXD", "MAXITER", "CONVTOL", "PPN", "OBS_PPN", "OBS_CHUNK",
+const FIELDS = ["LS", "AS", "TAU_WARM", "DTAU_WARM", "D_WARM", "DTAU", "MAXD", "FILTER_CAP", "MAXITER", "CONVTOL", "PPN", "OBS_PPN", "OBS_CHUNK",
   "MEM", "REQUIREMENTS", "N_SAMPLES", "LMIN"];
 const CHECKS = ["FORCE", "NICE"];
 const store = {
@@ -352,10 +353,12 @@ function setForm(f) {
 function axesOf(m, f) { return ["L", "a"]; }
 const axisLabel = (m, a) => MODELS[m].axisLabel[a] || a;
 // Tag as rgc_tag in server.py (the server checks it)
-function tagOf(m, f) { return `L-a_tw${f.TAU_WARM}_dtw${f.DTAU_WARM}_Dw${f.D_WARM}_dt${f.DTAU}_D${f.MAXD}`; }
+function tagOf(m, f) {
+  return `L-a_tw${f.TAU_WARM}_dtw${f.DTAU_WARM}_Dw${f.D_WARM}_dt${f.DTAU}_D${f.MAXD}` + (f.FILTER_CAP ? `_fc${f.FILTER_CAP}` : "");
+}
 function parseTag(m, tag) {
-  const r = tag.match(/^L-a_tw(.+)_dtw(.+)_Dw(\d+)_dt(.+)_D(\d+)$/);
-  return r ? { TAU_WARM: r[1], DTAU_WARM: r[2], D_WARM: r[3], DTAU: r[4], MAXD: r[5] } : null;
+  const r = tag.match(/^L-a_tw(.+)_dtw(.+)_Dw(\d+)_dt(.+)_D(\d+)(?:_fc(.+))?$/);
+  return r ? { TAU_WARM: r[1], DTAU_WARM: r[2], D_WARM: r[3], DTAU: r[4], MAXD: r[5], FILTER_CAP: r[6] || "" } : null;
 }
 // Grid values as in the file names: L integers, a with 4 decimals (sorted, duplicates dropped)
 function values(s, ints) {

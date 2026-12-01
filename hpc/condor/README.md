@@ -14,7 +14,8 @@ length L and the coupling a of J ∈ {1, a}, plus a dashboard on the laptop that
 
 A sweep is a **tag**, which names the fixed settings of the hybrid ITE, e.g. `L-a_tw5.0_dtw0.05_Dw8_dt1.0_D16`
 (warm-up: τ = 5, Δτ = 0.05, cap 8; implicit: Δτ = 1, cap 16; built by the dashboard and passed to the scripts as
-`TAG`). Its grid has L (an integer) as columns and a (`%.4f` in the file names) as rows:
+`TAG`), with `_fc<c>` appended when FILTER_CAP = c soft-caps log Z(u) in the implicit steps' filters (needed with
+disorder at larger L). Its grid has L (an integer) as columns and a (`%.4f` in the file names) as rows:
 
     data/RandomGoldenChain_HybridITE/<tag>/L<L>/a<a>.jld2       (state, per-step diagnostics, parameters)
     data/RandomGoldenChain_HybridITE/<tag>/L<L>/a<a>_obs.csv    (S̄(L/2) ± error, S̄(l) profile, E/L, ϵ_conv)
@@ -113,7 +114,7 @@ the pool: `condor_status -constraint has_julia -af:h machine cpus memory cpu_per
 ## Without the dashboard (on the access point, from the repo root)
 
     git pull
-    export TAG=L-a_tw5.0_dtw0.05_Dw8_dt1.0_D16 TAU_WARM=5.0 DTAU_WARM=0.05 D_WARM=8 DTAU=1.0 MAXD=16
+    export TAG=L-a_tw5.0_dtw0.05_Dw8_dt1.0_D16_fc1.0 TAU_WARM=5.0 DTAU_WARM=0.05 D_WARM=8 DTAU=1.0 MAXD=16 FILTER_CAP=1.0
     LS="12 24 48" AS="0.25 0.5 1" DRYRUN=1 bash hpc/condor/sweep_RGC.sh    # the points and the submit file
     LS="12 24 48" AS="0.25 0.5 1" bash hpc/condor/sweep_RGC.sh
     LS="12 24 48" AS="0.25 0.5 1" MAXITER=60 bash hpc/condor/sweep_RGC.sh  # continue unconverged points
@@ -121,7 +122,7 @@ the pool: `condor_status -constraint has_julia -af:h machine cpus memory cpu_per
 Without `POINTS` the sweep script decides from the states on the access point only, so after a Gather (states only on the
 laptop) it would submit those points again: use the dashboard, or pass `POINTS="L a,L a,…"` explicitly.
 
-Parameters (environment): `TAG`, `LS`, `AS`, `POINTS`, `TAU_WARM`, `DTAU_WARM`, `D_WARM`, `DTAU`, `MAXD`, `MAXITER`
+Parameters (environment): `TAG`, `LS`, `AS`, `POINTS`, `TAU_WARM`, `DTAU_WARM`, `D_WARM`, `DTAU`, `MAXD`, `FILTER_CAP`, `MAXITER`
 (implicit steps), `CONVTOL`, `SEED`, `RESUME` (default 1; 0: no resume), `N_SAMPLES` (observables), `FORCE`, `DRYRUN`.
 Condor resources: `PPN` (request_cpus; 8 sweep, 4 observables-only), `JULIA_THREADS`, `BLAS_THREADS` (ITE: 1 and
 `PPN`), `OBS_THREADS` (observables in the sweep job: `PPN`), `CHUNK` (points per observables-only job, 20), `MEM`

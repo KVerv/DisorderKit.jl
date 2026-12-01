@@ -58,7 +58,7 @@ RE_POINT = re.compile(r"^-?\d+(\.\d{4})?$")   # a point value as in the file nam
 NUM = r"^[0-9.eE+-]+$"
 # Environment variables the actions may pass to the condor scripts, with the allowed values
 PARAMS = {
-    "TAU_WARM": NUM, "DTAU_WARM": NUM, "D_WARM": r"^\d+$", "DTAU": NUM, "MAXD": r"^\d+$",
+    "TAU_WARM": NUM, "DTAU_WARM": NUM, "D_WARM": r"^\d+$", "DTAU": NUM, "MAXD": r"^\d+$", "FILTER_CAP": NUM,
     "MAXITER": r"^\d+$", "CONVTOL": NUM, "PPN": r"^\d+$", "OBS_THREADS": r"^\d+$",
     "MEM": r"^\d+(\.\d+)? ?[KMGT]?B?$", "DISK": r"^\d+(\.\d+)? ?[KMGT]?B?$",
     "REQUIREMENTS": r"^[A-Za-z0-9_ .<>=!&|()\"']*$", "NICE": r"^(TRUE|FALSE)$",
@@ -82,7 +82,8 @@ MODELS = {
         "prefix": {"ite": "RGC", "obs": "RGC_obs"},     # log file prefixes (JOBNAME of the scripts)
         "grid": ("LS", "AS"),                           # the page's value lists of the two axes
         "obs_marker": "L = {x}, a = {y}",               # point marker in the observables log
-        "model_params": ["TAU_WARM", "DTAU_WARM", "D_WARM", "DTAU", "MAXD"],
+        "model_params": ["TAU_WARM", "DTAU_WARM", "D_WARM", "DTAU", "MAXD", "FILTER_CAP"],
+        "optional": ["FILTER_CAP"],                     # model parameters that may be empty (FILTER_CAP: no cap)
         "extra": {"submit": ["SEED"]},
         "plot_params": ["LMIN"],
     },
@@ -103,10 +104,11 @@ def script_params(model, action):
 
 
 def rgc_tag(values):
-    """Tag of an RGC sweep: "L-a_" and the fixed settings, values verbatim, e.g. L-a_tw5.0_dtw0.05_Dw8_dt1.0_D16. The
-    page builds the same string (tagOf) to name the sweep."""
+    """Tag of an RGC sweep: "L-a_" and the fixed settings, values verbatim, e.g. L-a_tw5.0_dtw0.05_Dw8_dt1.0_D16, with
+    "_fc<FILTER_CAP>" appended when a filter cap is set. The page builds the same string (tagOf) to name the sweep."""
+    cap = values.get("FILTER_CAP", "")
     return (f"L-a_tw{values['TAU_WARM']}_dtw{values['DTAU_WARM']}_Dw{values['D_WARM']}_dt{values['DTAU']}"
-            f"_D{values['MAXD']}")
+            f"_D{values['MAXD']}" + (f"_fc{cap}" if cap else ""))
 
 
 def axes_of(model, tag=None):
@@ -773,7 +775,7 @@ class Dashboard:
         sweep's tag (the page and rgc_tag agree)."""
         values = self._check(params, script_params(model, action))
         for k in MODELS[model]["model_params"]:
-            if k not in values:
+            if k not in values and k not in MODELS[model].get("optional", []):
                 raise ValueError(f"{k} is not set")
         want = rgc_tag(values)
         if want != tag:
@@ -1145,6 +1147,9 @@ def selftest():
     fixed = {"TAU_WARM": "5.0", "DTAU_WARM": "0.05", "D_WARM": "8", "DTAU": "1.0", "MAXD": "16"}
     tag = rgc_tag(fixed)
     assert tag == "L-a_tw5.0_dtw0.05_Dw8_dt1.0_D16", tag
+    ctag = rgc_tag({**fixed, "FILTER_CAP": "1.0"})
+    assert ctag == "L-a_tw5.0_dtw0.05_Dw8_dt1.0_D16_fc1.0", ctag
+    assert rgc_tag({**fixed, "FILTER_CAP": ""}) == tag
     assert axes_of("RGC") == ("L", "a")
     assert point_file("RGC", tag, "24", "0.5000") == f"data/RandomGoldenChain_HybridITE/{tag}/L24/a0.5000.jld2"
     assert point_file("RGC", tag, "24", "0.5000", "_obs.csv") == f"data/RandomGoldenChain_HybridITE/{tag}/L24/a0.5000_obs.csv"
@@ -1157,7 +1162,10 @@ def selftest():
     d = Dashboard.__new__(Dashboard)
     v = d._values("RGC", tag, {**fixed, "MAXITER": "60", "LS": "12 24"}, "submit")
     assert v["TAG"] == tag and v["MAXITER"] == "60" and "LS" not in v
-    for bad in ({**fixed, "MAXD": "32"}, {k: x for k, x in fixed.items() if k != "DTAU"}, {**fixed, "MAXITER": "3;rm"}):
+    v = d._values("RGC", ctag, {**fixed, "FILTER_CAP": "1.0"}, "submit")
+    assert v["TAG"] == ctag and v["FILTER_CAP"] == "1.0"
+    assert "FILTER_CAP" not in d._values("RGC", tag, {**fixed, "FILTER_CAP": ""}, "submit")
+    for bad in ({**fixed, "MAXD": "32"}, {**fixed, "FILTER_CAP": "1.0"}, {**fixed, "FILTER_CAP": "1;rm"}, {k: x for k, x in fixed.items() if k != "DTAU"}, {**fixed, "MAXITER": "3;rm"}):
         try:
             d._values("RGC", tag, bad, "submit")
             raise AssertionError(f"accepted {bad}")

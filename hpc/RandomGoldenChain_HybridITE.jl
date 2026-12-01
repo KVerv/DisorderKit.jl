@@ -5,7 +5,9 @@
 #   1. explicit disorder-normalized imaginary time steps (Groundstate_FiniteNormalizedITE) of DTAU_WARM up to
 #      τ = TAU_WARM at cap D_WARM, from a random start (seeded),
 #   2. implicit Crank-Nicolson steps (Groundstate_FiniteImplicitITE) of DTAU at cap MAXD, at most MAXITER steps, until
-#      ϵ_conv ≤ CONVTOL.
+#      ϵ_conv ≤ CONVTOL. FILTER_CAP soft-caps |log Z(u)| in the inverse-norm filters of the implicit steps
+#      (c·tanh(log Z/c), the filter_cap of Groundstate_FiniteImplicitITE): with disorder the spread of log Z over the
+#      words grows with L, and without a cap the filter fails its probe check (DomainError) at larger L.
 # The entanglement entropies are computed afterwards by hpc/observables_RandomGoldenChain_HybridITE.jl.
 #
 # Usage (from the repo root, normally through hpc/condor/sweep_RGC.sh):
@@ -22,7 +24,7 @@
 #
 # Environment (required): TAG (the sweep tag, built by the dashboard), TAU_WARM, DTAU_WARM, D_WARM, DTAU, MAXD, MAXITER,
 #   CONVTOL, DATA_DIR
-# Optional: BLAS_THREADS (default: as many as Julia threads), RESUME (default 1), SEED (default 20266001: the random
+# Optional: FILTER_CAP (empty or unset: no cap), BLAS_THREADS (default: as many as Julia threads), RESUME (default 1), SEED (default 20266001: the random
 #   start and the randomized compressions; a run from scratch with another SEED gives an independent trajectory)
 #
 # Output: <DATA_DIR>/RandomGoldenChain_HybridITE/<TAG>/L<L>/a<a>.jld2 with ψ, info (per-step diagnostics of the
@@ -104,6 +106,9 @@ D_warm = parse(Int, param("D_WARM"))
 maxD = parse(Int, param("MAXD"))
 maxiter = parse(Int, param("MAXITER"))
 convtol = parse(Float64, param("CONVTOL"))
+filter_cap = let s = strip(get(ENV, "FILTER_CAP", ""))
+    isempty(s) ? nothing : parse(Float64, s)
+end
 seed0 = parse(Int, get(ENV, "SEED", "20266001"))
 Js = [1.0, a]
 ps = [0.5, 0.5]
@@ -126,7 +131,7 @@ function load_resume(filename)
     end
     sp = stored.params
     (sp.L == L && sp.Js == Js && sp.ps == ps && sp.τ_warm == τ_warm && sp.Δτ_warm == Δτ_warm && sp.D_warm == D_warm &&
-     sp.Δτ == Δτ && sp.maxD == maxD) || return nothing, "stored state has other parameters"
+     sp.Δτ == Δτ && sp.maxD == maxD && get(sp, :filter_cap, nothing) == filter_cap) || return nothing, "stored state has other parameters"
     ϵ = isempty(stored.info.ϵsconv) ? Inf : last(stored.info.ϵsconv)
     ϵ <= convtol && return nothing, "stored state is converged (ϵ = $ϵ)"
     sp.maxiter < maxiter && stored.nsteps < maxiter || return nothing, "stored state already has maxiter $(sp.maxiter) ≥ $maxiter"
@@ -135,9 +140,9 @@ end
 stored, why = load_resume(filename)
 n0 = stored === nothing ? 0 : stored.nsteps
 
-params = (; L, a, Js, ps, τ_warm, Δτ_warm, D_warm, Δτ, maxD, maxiter, convtol, resumed_from = n0, seed = seed0, tag)
+params = (; L, a, Js, ps, τ_warm, Δτ_warm, D_warm, Δτ, maxD, filter_cap, maxiter, convtol, resumed_from = n0, seed = seed0, tag)
 println("Random golden chain, hybrid ITE: L = $L, J ∈ {1, $a} (p = 1/2), warm-up τ = $τ_warm (Δτ = $Δτ_warm, D = $D_warm), ",
-        "implicit Δτ = $Δτ (D = $maxD), at most $maxiter implicit steps, convtol = $convtol")
+        "implicit Δτ = $Δτ (D = $maxD, filter cap $(something(filter_cap, "none"))), at most $maxiter implicit steps, convtol = $convtol")
 println("Output: $filename")
 
 astuple(info) = NamedTuple{fieldnames(typeof(info))}(Tuple(getfield(info, f) for f in fieldnames(typeof(info))))
@@ -161,7 +166,7 @@ end
 
 # 2. Implicit steps
 @info "Implicit: at most $(maxiter - n0) steps"
-implicit = DisorderKit.Groundstate_FiniteImplicitITE(; maxD, maxiter = maxiter - n0, convtol, verbosity = 1,
+implicit = DisorderKit.Groundstate_FiniteImplicitITE(; maxD, maxiter = maxiter - n0, convtol, filter_cap, verbosity = 1,
                                                      timer_output = to, seed = seed0 + 1 + n0)
 t_impl = @elapsed ψ, _, info_i = DisorderKit.groundstate(ψw, Hs, Δτ, implicit)
 
