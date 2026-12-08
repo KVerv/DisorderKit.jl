@@ -379,7 +379,7 @@ def merge(remote, local, queue, history, obs_version="", attrs=("BHC_x", "BHC_y"
         o = r if r.get("obs") else l               # observables: likewise
         where = [w for w, x in (("laptop", l), ("access point", r)) if x.get("state") or x.get("obs")]
         rec = {"x": p["x"], "y": p["y"], "eps": f.get("eps"), "nsteps": f.get("nsteps"), "maxiter": f.get("maxiter"), "resumed_from": f.get("resumed_from"), "seed": f.get("seed"),
-               "convtol": f.get("convtol"), "mtime": f.get("mtime"), "has_state": bool(f.get("state")),
+               "convtol": f.get("convtol"), "mtime": f.get("mtime"), "has_state": bool(f.get("state")), "stopped": f.get("stopped"),
                "obs_version": o.get("obs_version"), "where": where,
                "on_remote": bool(r.get("state") or r.get("obs")), "reason": None, "job": None, "obs_job": None,
                "values": o.get("values") or {}}
@@ -471,8 +471,8 @@ def needs_run(p, maxiter, convtol, force=False):
     eps = float("inf") if eps is None else eps
     if eps <= convtol:
         return None
-    if maxiter > (p.get("maxiter") or 0):
-        return "resume"                               # continues the ITE from the stored state
+    if maxiter > (p.get("maxiter") or 0) or (p.get("stopped") and (p.get("nsteps") or 0) < maxiter):
+        return "resume"                               # continues the ITE from the stored state (also a run that stopped early)
     if convtol < (p.get("convtol") or float("inf")):
         return "rerun"
     return None
@@ -1084,6 +1084,9 @@ def selftest():
     assert needs_run(recs[("12", "1.0000")], 30, 1e-9) is None              # unconverged, same settings
     assert needs_run(recs[("12", "1.0000")], 60, 1e-9) == "resume"          # more steps: continue the state
     assert needs_run(recs[("12", "1.0000")], 30, 1e-10) == "rerun"          # only a smaller CONVTOL
+    stopped = dict(recs[("12", "1.0000")], stopped="step 4: DomainError", nsteps=3)
+    assert needs_run(stopped, 30, 1e-9) == "resume"                         # stopped early: continue within maxiter
+    assert needs_run(dict(stopped, nsteps=30), 30, 1e-9) is None            # ... unless maxiter is used up
     assert needs_run(recs[("24", "0.5000")], 60, 1e-9) is None              # in the queue
     assert needs_run(recs[("96", "0.5000")], 30, 1e-9, force=True) == "run"
     assert sections("@@A\n1\n2\n@@B\n@@END\n") == {"A": "1\n2", "B": "", "END": ""}

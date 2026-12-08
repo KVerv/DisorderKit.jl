@@ -52,7 +52,9 @@ The workflow, one button each:
    the cluster runs the code on GitHub) and submits every grid point without a result on the laptop or the access point.
    Each job runs the hybrid ITE and the observables. Points that are done or in the queue are skipped; raise MAXITER
    to continue unconverged points from their stored state with more implicit steps (up to MAXITER in total; a state
-   that is only on the laptop is uploaded first), or lower CONVTOL to rerun them from scratch. FORCE restarts every
+   that is only on the laptop is uploaded first). A point whose run stopped early (an implicit step failed: its filter
+   stayed inadmissible after the retries; the stored state is the last completed step, "Why" says which step) is
+   continued by Submit without raising MAXITER, or lower CONVTOL to rerun them from scratch. FORCE restarts every
    point from scratch. *Preview* shows what would be submitted.
 2. **Gather**: copies the finished results to this repo's `data/` (rsync), then deletes them on the access point, with
    their logs, and the cluster logs and submit files once no job of the sweep is left. A file is deleted only after it was

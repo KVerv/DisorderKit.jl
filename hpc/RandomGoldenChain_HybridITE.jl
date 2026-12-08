@@ -17,7 +17,8 @@
 #       (run, resume, rerun or uptodate) and the reason:
 #   run       there is no (readable) stored state
 #   uptodate  the stored state is converged for this job: final ϵ_conv ≤ CONVTOL
-#   resume    it is not, and MAXITER > stored maxiter (and RESUME ≠ 0): more implicit steps from the stored state
+#   resume    it is not, and MAXITER > stored maxiter, or the stored run stopped early (a failed implicit step) after
+#             fewer than MAXITER steps (and RESUME ≠ 0): more implicit steps from the stored state
 #   rerun     it is not, and CONVTOL < stored convtol only (or RESUME = 0): the rerun starts from scratch
 #   uptodate  it is not, but the same settings would give the same result
 # <a> is used verbatim in the file names (the sweep formats it %.4f), <L> is an integer.
@@ -61,13 +62,16 @@ function status(filename, maxiter, convtol)
     stored = try
         jldopen(filename, "r") do f
             ϵs = f["info"].ϵsconv
-            (; maxiter = f["params"].maxiter, convtol = f["params"].convtol, ϵ = isempty(ϵs) ? Inf : last(ϵs))
+            (; maxiter = f["params"].maxiter, convtol = f["params"].convtol, ϵ = isempty(ϵs) ? Inf : last(ϵs),
+             stopped = haskey(f, "stopped") && f["stopped"] !== nothing, nsteps = haskey(f, "nsteps") ? f["nsteps"] : length(ϵs))
         end
     catch e
         return "run", "unreadable state: $(sprint(showerror, e))"
     end
     ϵ = "ϵ = $(round(stored.ϵ; sigdigits = 2))"
     stored.ϵ <= convtol && return "uptodate", "converged: $ϵ ≤ convtol $convtol"
+    resume_enabled && stored.stopped && stored.nsteps < maxiter &&
+        return "resume", "stopped early after $(stored.nsteps) implicit steps ($ϵ), continues from the stored state"
     changes = String[]
     maxiter > stored.maxiter && push!(changes, "maxiter $(stored.maxiter) → $maxiter")
     convtol < stored.convtol && push!(changes, "convtol $(stored.convtol) → $convtol")
@@ -125,7 +129,7 @@ function load_resume(filename)
     stored = try
         jldopen(filename, "r") do f
             (; ψ = f["ψ"], info = f["info"], info_warm = f["info_warm"], params = f["params"], meta = f["meta"],
-             nsteps = f["nsteps"])
+             nsteps = f["nsteps"], stopped = haskey(f, "stopped") ? f["stopped"] : nothing)
         end
     catch e
         return nothing, "unreadable stored state: $(sprint(showerror, e))"
@@ -135,8 +139,9 @@ function load_resume(filename)
      sp.Δτ == Δτ && sp.maxD == maxD && get(sp, :filter_cap, nothing) == filter_cap) || return nothing, "stored state has other parameters"
     ϵ = isempty(stored.info.ϵsconv) ? Inf : last(stored.info.ϵsconv)
     ϵ <= convtol && return nothing, "stored state is converged (ϵ = $ϵ)"
-    sp.maxiter < maxiter && stored.nsteps < maxiter || return nothing, "stored state already has maxiter $(sp.maxiter) ≥ $maxiter"
-    return stored, "unconverged after $(stored.nsteps) implicit steps (ϵ = $(round(ϵ; sigdigits = 2)))"
+    stopped = haskey(stored, :stopped) && stored.stopped !== nothing    # a run that stopped early continues within its maxiter
+    (sp.maxiter < maxiter || stopped) && stored.nsteps < maxiter || return nothing, "stored state already has maxiter $(sp.maxiter) ≥ $maxiter"
+    return stored, "$(stopped ? "stopped early" : "unconverged") after $(stored.nsteps) implicit steps (ϵ = $(round(ϵ; sigdigits = 2)))"
 end
 stored, why = load_resume(filename)
 n0 = stored === nothing ? 0 : stored.nsteps
@@ -174,8 +179,10 @@ t_impl = @elapsed ψ, _, info_i = DisorderKit.groundstate(ψw, Hs, Δτ, implici
 # A failed implicit step stops the run with the last completed state (info.stopped: the error), which is stored as an
 # unconverged result: raising MAXITER continues it (with other random streams), nothing is lost
 info = astuple(info_i)
-stored === nothing || (info = NamedTuple{keys(info)}(Tuple(k == :stopped ? info[k] :
-                                                           vcat(stored.info[k], info[k]) for k in keys(info))))
+# Diagnostics that a stored run predates (filter_retries, loose_resets) are padded with zeros for its steps
+merged(k) = k == :stopped ? info[k] :
+            haskey(stored.info, k) ? vcat(stored.info[k], info[k]) : vcat(zeros(eltype(info[k]), length(stored.info.Es)), info[k])
+stored === nothing || (info = NamedTuple{keys(info)}(Tuple(merged(k) for k in keys(info))))
 nsteps = length(info.Es)
 converged = info.stopped === nothing && !isempty(info.ϵsconv) && info.ϵsconv[end] <= convtol
 stopped = info.stopped

@@ -392,7 +392,18 @@ all_words(ψ) = [collect(w) for w in Iterators.product(eachindex.(ψ.ps)...)]
         @test info.reset && info.rms_log_norm > 1 && info.post_reset_rms_log_norm < 1e-10
         @test DisorderKit.rms_log_norm(φ, words) ≈ info.post_reset_rms_log_norm
         φ, info = DisorderKit.implicit_step(ψt, Hs; kw..., norm_reset_threshold = nothing, rng = Xoshiro(3))
-        @test !info.reset && isnothing(info.post_reset_rms_log_norm) && isnothing(info.reset_filter)
+        @test !info.reset && isnothing(info.post_reset_rms_log_norm) && isnothing(info.reset_filter) && info.loose_resets == 0
+        # Redraws: none needed for an admissible filter; an impossible (negative) probe tolerance still fails after them
+        F, finfo = DisorderKit.retried_inverse_norm_filter(ψt; power = -0.5, width = 64, max_rank = 64, rng = Xoshiro(1))
+        @test finfo.retries == 0
+        @test_throws DomainError DisorderKit.retried_inverse_norm_filter(ψt; retries = 2, width = 64, max_rank = 8, probe_tol = -1.0,
+                                                                         rng = Xoshiro(1))
+        # A reset filter too weak for the probe check (rank 1): loose passes lower the RMS of log Z instead of failing
+        weak = (width = 2, max_rank = 1)
+        @test_throws DomainError DisorderKit.inverse_norm_filter(ψt; power = -0.5, weak..., rng = Xoshiro(1))
+        φ, finfo, loose = DisorderKit.norm_reset(ψt, words; maxD = 64, retries = 0, filter_kw = weak, rng = Xoshiro(1))
+        @test loose >= 1 && DisorderKit.rms_log_norm(φ, words) < DisorderKit.rms_log_norm(ψt, words) / 2
+        @test_throws DomainError DisorderKit.norm_reset(ψt, words; maxD = 64, retries = 0, loose_passes = 0, filter_kw = weak, rng = Xoshiro(1))
         @test length(info.linear) == 2 && all(s -> s.misses == 0, info.linear)
         # Anyons: the golden chain, sampled words
         Hf = DisorderKit.golden_chain([1.0, 0.5])
@@ -437,7 +448,7 @@ all_words(ψ) = [collect(w) for w in Iterators.product(eachindex.(ψ.ps)...)]
                                             DisorderKit.Groundstate_FiniteNormalizedITE(; maxD = 8, maxiter = 30, convtol = 0.0))
         alg = DisorderKit.Groundstate_FiniteImplicitITE(; maxD = 16, maxiter = 15, convtol = 0.0)
         ψ, data, info = DisorderKit.groundstate(ψw, H, 1.0, alg)
-        @test length(info.Es) == length(data) == 15
+        @test length(info.Es) == length(data) == length(info.filter_retries) == length(info.loose_resets) == 15
         @test sum(info.linear_misses) == 0
         @test abs(info.Es[end] - ff.E) < 5e-5 < abs(iw.Es[end] - ff.E)
         @test info.residual_rms[end] < 0.02

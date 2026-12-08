@@ -249,6 +249,21 @@ function inverse_norm_filter(ψ::FiniteDisorderMPS; power::Real = -1.0, width::I
     return best.F, info
 end
 
+# inverse_norm_filter, redrawn up to `retries` times after a DomainError: the cross and the probe words are random, and
+# a filter that just misses the probe tolerance usually passes with fresh draws (later attempts continue rng's stream).
+# Returns (FiniteDisorderFilter, info) with info.retries the failed attempts; rethrows the last DomainError
+function retried_inverse_norm_filter(ψ::FiniteDisorderMPS; retries::Int = 3, rng::AbstractRNG = Random.default_rng(), kwargs...)
+    retries >= 0 || throw(ArgumentError("retries should be nonnegative"))
+    for attempt in 0:retries
+        try
+            F, info = inverse_norm_filter(ψ; rng = rng, kwargs...)
+            return F, merge(info, (retries = attempt,))
+        catch err
+            (err isa DomainError && attempt < retries) || rethrow()
+        end
+    end
+end
+
 #==========================================================================================
  The residual energy E_res(u) ≈ ⟨H₁⟩_u
 ==========================================================================================#
@@ -256,7 +271,7 @@ end
 # Shifted Hamiltonian and residual energy of ψ for the implicit step (port of normalized_shift_and_energy):
 #   1. the one-site shift s and H₁ = H - s (energy_shift);
 #   2. R(u) = √P(u) ⟨y_u|H₁|y_u⟩ by SRC (src_energy, sketch and rounding rank max(energy_rank, 2));
-#   3. G(u) ≈ Z(u)⁻¹ (inverse_norm_filter, power -1);
+#   3. G(u) ≈ Z(u)⁻¹ (inverse_norm_filter, power -1, redrawn up to filter_retries times: retried_inverse_norm_filter);
 #   4. √P(u) E_res(u) = R(u) G(u) by the scalar-pair SRC, sketch up to energy_rank + min(16, max(4, energy_rank ÷ 2)), rounded
 #      to energy_rank; then √P is divided out.
 # energy_rank = 0: shift only (E_res = nothing, so G = H₁). Each stage draws from its own random stream (seeded from rng).
@@ -264,7 +279,7 @@ end
 # and info = (shift, energy, filter, pair) the EnergyShift and the infos of the three stages
 function normalized_shift_and_energy(ψ::FiniteDisorderMPS, J::FiniteJordanMPO; energy_rank::Int, filter_max_rank::Int = max(energy_rank, 1),
                                      cross_width::Int = 2 * filter_max_rank, cross_cycles::Int = 3, filter_tail_tol::Real = 1e-6,
-                                     max_phase::Real = 0.5, filter_cap = nothing, rng::AbstractRNG = Random.default_rng(),
+                                     max_phase::Real = 0.5, filter_cap = nothing, filter_retries::Int = 3, rng::AbstractRNG = Random.default_rng(),
                                      to::TimerOutput = TimerOutput())
     energy_rank >= 0 || throw(ArgumentError("energy_rank should be nonnegative"))
     @timeit to "energy_shift" shift, H1 = energy_shift(ψ, J; to = to)
@@ -272,9 +287,10 @@ function normalized_shift_and_energy(ψ::FiniteDisorderMPS, J::FiniteJordanMPO; 
     rng_energy, rng_filter, rng_pair = (Xoshiro(rand(rng, UInt64)) for _ in 1:3)
     rank = max(energy_rank, 2)                                # the energy SRC needs rank >= 2; the pair enforces the cap
     @timeit to "src_energy" R, einfo = src_energy(ψ, H1; max_rank = rank, round_rank = rank, rng = rng_energy, to = to)
-    @timeit to "inverse_norm_filter" G, finfo = inverse_norm_filter(ψ; power = -1.0, width = cross_width, cycles = cross_cycles,
-                                                                    max_rank = filter_max_rank, tail_tol = filter_tail_tol,
-                                                                    max_phase = max_phase, cap = filter_cap, rng = rng_filter, to = to)
+    @timeit to "inverse_norm_filter" G, finfo = retried_inverse_norm_filter(ψ; retries = filter_retries, power = -1.0, width = cross_width,
+                                                                            cycles = cross_cycles, max_rank = filter_max_rank,
+                                                                            tail_tol = filter_tail_tol, max_phase = max_phase,
+                                                                            cap = filter_cap, rng = rng_filter, to = to)
     @timeit to "src_pair" E, pinfo = src_scalar_pair(R, G; max_rank = energy_rank + min(16, max(4, energy_rank ÷ 2)),
                                                      round_rank = energy_rank, rng = rng_pair, to = to)
     Eres = unweighted_train(E)

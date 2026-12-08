@@ -313,21 +313,66 @@ end
 # RMS of log Z(u) over the words (0 for a sector-normalized state)
 rms_log_norm(ψ::FiniteDisorderMPS, words) = sqrt(sum(abs2, normalization_residuals(ψ, words)) / length(words))
 
+# Norm reset of x towards Z(u) = 1: the filter f ≈ Z^(-1/2) (retried_inverse_norm_filter, power -½, filter_kw, up to
+# `retries` redraws) and the variational fit of f ⊙ x at maxD (`sweeps` sweeps). If that filter stays inadmissible, up to
+# loose_passes loose resets: the best candidate without the probe tolerance (positivity and scale still required), a pass
+# kept only when it lowers the RMS of log Z over the words (rms: that of x, if known); after them the strict reset once
+# more, unless the RMS is already at most `threshold`, and if it is still inadmissible the state of the loose passes is
+# kept. When no loose pass helps, the DomainError of the strict filter is rethrown.
+# Returns (state, info of the strict filter or nothing, loose passes kept)
+function norm_reset(x::FiniteDisorderMPS, words; maxD::Int, sweeps::Int = 2, threshold = nothing, rms = nothing, retries::Int = 3,
+                    loose_passes::Int = 4, filter_kw = (;), rng::AbstractRNG = Random.default_rng(), to::TimerOutput = TimerOutput())
+    apply(χ, F) = check_finite(unweighted_state(variational_filter_reset(weighted_tensors(χ), F; maxD = maxD, sweeps = sweeps), χ),
+                               "norm reset")
+    strict(χ) = @timeit to "reset_filter" retried_inverse_norm_filter(χ; filter_kw..., retries = retries, power = -0.5, rng = rng, to = to)
+    F, finfo = try
+        strict(x)
+    catch err
+        err isa DomainError || rethrow()
+        φ, current, loose = x, something(rms, rms_log_norm(x, words)), 0
+        @timeit to "loose_resets" for _ in 1:loose_passes
+            χ = try
+                Fl, = inverse_norm_filter(φ; filter_kw..., power = -0.5, probe_tol = Inf, rng = rng, to = to)
+                apply(φ, Fl)
+            catch e
+                e isa DomainError || rethrow()
+                break
+            end
+            r = rms_log_norm(χ, words)
+            r < current || break
+            φ, current, loose = χ, r, loose + 1
+            !isnothing(threshold) && current <= threshold && break
+        end
+        loose == 0 && rethrow(err)
+        !isnothing(threshold) && current <= threshold && return φ, nothing, loose
+        try
+            F, finfo = strict(φ)
+            return (@timeit to "reset_projection" apply(φ, F)), finfo, loose
+        catch e
+            e isa DomainError || rethrow()
+            return φ, nothing, loose                                   # keep the state of the loose passes
+        end
+    end
+    return (@timeit to "reset_projection" apply(x, F)), finfo, 0
+end
+
 # One implicit imaginary time step of ψ (port of implicit_step):
 #   1. H₁ and the residual energy E_res (normalized_shift_and_energy; energy_rank, filter_max_rank, cross_width, cross_cycles,
-#      filter_tail_tol, max_phase, filter_cap as there);
+#      filter_tail_tol, max_phase, filter_cap, filter_retries as there);
 #   2. the linear solve M₊ x = M₋ y (implicit_linear_step; dτ, θ, maxD, sweeps, krylov_tol, krylov_maxiter);
-#   3. if words are given and the RMS of log Z(u) over them exceeds norm_reset_threshold, the norm reset: the filter
-#      Z^(-1/2) of x (inverse_norm_filter, power -½, same filter settings) and the variational fit of f ⊙ x at maxD
-#      (norm_reset_sweeps sweeps).
+#   3. if words are given and the RMS of log Z(u) over them exceeds norm_reset_threshold, the norm reset of x (norm_reset:
+#      same filter settings, filter_retries redraws, norm_reset_sweeps sweeps, and up to loose_reset_passes loose resets
+#      when the reset filter stays inadmissible, e.g. after a large first step from a poorly normalized warm-up).
 # The stages draw from their own random streams (seeded from rng). Returns (FiniteDisorderMPS, info) with info the
 # EnergyShift, the residual energy stage infos and bond dimensions of E_res, the per-sweep linear stats, the RMS log
-# norms before and after the reset (nothing without words), whether the reset ran and its filter info
+# norms before and after the reset (nothing without words), whether the reset ran, its filter info (nothing when the
+# loose passes ended without a strict reset) and the number of loose passes kept
 function implicit_step(ψ::FiniteDisorderMPS, J::FiniteJordanMPO; dτ::Real, θ::Real = 0.5, maxD::Int, sweeps::Int = 2,
                        energy_rank::Int, filter_max_rank::Int = max(energy_rank, 1), cross_width::Int = 2 * filter_max_rank,
                        cross_cycles::Int = 3, filter_tail_tol::Real = 1e-6, max_phase::Real = 0.5, filter_cap = nothing,
-                       krylov_tol::Real = 1e-10, krylov_maxiter::Int = 25, words = nothing, norm_reset_threshold = 0.02,
-                       norm_reset_sweeps::Int = 2, rng::AbstractRNG = Random.default_rng(), to::TimerOutput = TimerOutput())
+                       filter_retries::Int = 3, krylov_tol::Real = 1e-10, krylov_maxiter::Int = 25, words = nothing,
+                       norm_reset_threshold = 0.02, norm_reset_sweeps::Int = 2, loose_reset_passes::Int = 4,
+                       rng::AbstractRNG = Random.default_rng(), to::TimerOutput = TimerOutput())
     length(ψ) >= 2 || throw(ArgumentError("the implicit step needs at least two sites"))
     isnothing(words) || !isempty(words) || throw(ArgumentError("words should be nonempty when given"))
     rng_energy, rng_filter = (Xoshiro(rand(rng, UInt64)) for _ in 1:2)
@@ -336,21 +381,21 @@ function implicit_step(ψ::FiniteDisorderMPS, J::FiniteJordanMPO; dτ::Real, θ:
     @timeit to "shift_and_energy" _, E, einfo = normalized_shift_and_energy(ψ, J; energy_rank = energy_rank, filter_max_rank = filter_max_rank,
                                                                             cross_width = cross_width, cross_cycles = cross_cycles,
                                                                             filter_tail_tol = filter_tail_tol, max_phase = max_phase,
-                                                                            filter_cap = filter_cap, rng = rng_energy, to = to)
+                                                                            filter_cap = filter_cap, filter_retries = filter_retries,
+                                                                            rng = rng_energy, to = to)
     @timeit to "linear_step" φ, stats = implicit_linear_step(ψ, J, einfo.shift, E; dτ = dτ, θ = θ, maxD = maxD, sweeps = sweeps,
                                                               krylov_tol = krylov_tol, krylov_maxiter = krylov_maxiter, to = to)
     check_finite(φ, "implicit linear solution")
     rms = isnothing(words) ? nothing : rms_log_norm(φ, words)
     reset = !isnothing(rms) && !isnothing(norm_reset_threshold) && rms > norm_reset_threshold
-    post, finfo = nothing, nothing
+    post, finfo, loose = nothing, nothing, 0
     if reset
-        @timeit to "reset_filter" F, finfo = inverse_norm_filter(φ; power = -0.5, filter_kw..., rng = rng_filter, to = to)
-        @timeit to "reset_projection" z = variational_filter_reset(weighted_tensors(φ), F; maxD = maxD, sweeps = norm_reset_sweeps)
-        φ = check_finite(unweighted_state(z, φ), "norm reset")
+        φ, finfo, loose = norm_reset(φ, words; maxD, sweeps = norm_reset_sweeps, threshold = norm_reset_threshold, rms,
+                                     retries = filter_retries, loose_passes = loose_reset_passes, filter_kw, rng = rng_filter, to)
         post = rms_log_norm(φ, words)
     end
     info = (shift = einfo.shift, energy = einfo, energy_ranks = isnothing(E) ? Int[] : bond_dimensions(E), linear = stats,
-            rms_log_norm = rms, reset = reset, post_reset_rms_log_norm = post, reset_filter = finfo)
+            rms_log_norm = rms, reset = reset, post_reset_rms_log_norm = post, reset_filter = finfo, loose_resets = loose)
     return φ, info
 end
 
@@ -422,11 +467,13 @@ struct Groundstate_FiniteImplicitITE <: AbstractAlgorithm
     filter_tail_tol::Float64
     max_phase::Float64
     filter_cap::Union{Nothing, Float64} # soft cap of |log Z| in the inverse-norm filters (soft_cap)
+    filter_retries::Int                 # redraws of an inadmissible inverse-norm filter (retried_inverse_norm_filter)
     krylov_tol::Float64
     krylov_maxiter::Int
     norm_reset_threshold::Union{Nothing, Float64}   # RMS log Z(u) over the assessment words above which the norm is reset
                                                     # (0.005, below disorder_itebd's 0.02: the Z-weighted energy then stays unbiased)
     norm_reset_sweeps::Int
+    loose_reset_passes::Int             # loose resets when the reset filter stays inadmissible (implicit_step)
     n_assess::Int
     seed::Int
     convtol::Float64
@@ -442,13 +489,15 @@ struct Groundstate_FiniteImplicitITE <: AbstractAlgorithm
                                            filter_rank_ratio::Union{Nothing, Real} = nothing, filter_max_rank::Union{Nothing, Int} = nothing,
                                            cross_width_ratio::Union{Nothing, Real} = nothing, cross_width::Union{Nothing, Int} = nothing,
                                            cross_cycles::Int = 3, filter_tail_tol::Real = 1e-6, max_phase::Real = 0.5,
-                                           filter_cap::Union{Nothing, Real} = nothing, krylov_tol::Real = 1e-10, krylov_maxiter::Int = 25,
-                                           norm_reset_threshold::Union{Nothing, Real} = 0.005, norm_reset_sweeps::Int = 2,
+                                           filter_cap::Union{Nothing, Real} = nothing, filter_retries::Int = 3, krylov_tol::Real = 1e-10,
+                                           krylov_maxiter::Int = 25, norm_reset_threshold::Union{Nothing, Real} = 0.005,
+                                           norm_reset_sweeps::Int = 2, loose_reset_passes::Int = 4,
                                            n_assess::Int = 128, seed::Int = 20266002, convtol::Real = 1e-8, maxiter::Int = 100,
                                            verbosity::Int = 0, timer_output::TimerOutput = TimerOutput(),
                                            finalizer::Finalizer = Finalizer(Float64, energy_density),
                                            checkpoint_file::Union{Nothing, String} = nothing, checkpoint_every::Int = 10)
         checkpoint_every >= 1 || throw(ArgumentError("checkpoint_every should be positive"))
+        filter_retries >= 0 && loose_reset_passes >= 0 || throw(ArgumentError("filter_retries and loose_reset_passes should be nonnegative"))
         schedule = maxD isa Int ? [1 => maxD] : maxD
         (!isempty(schedule) && all(s -> s.first >= 1 && s.second >= 1, schedule)) || throw(ArgumentError("invalid cap schedule"))
         0 <= θ <= 1 || throw(ArgumentError("θ should be in [0, 1]"))
@@ -456,8 +505,8 @@ struct Groundstate_FiniteImplicitITE <: AbstractAlgorithm
             throw(ArgumentError("rank ratios should be positive"))
         isnothing(energy_rank) || energy_rank >= 0 || throw(ArgumentError("energy_rank should be nonnegative"))
         return new(schedule, θ, sweeps, energy_rank_ratio, energy_rank, filter_rank_ratio, filter_max_rank, cross_width_ratio, cross_width,
-                   cross_cycles, filter_tail_tol, max_phase, filter_cap, krylov_tol, krylov_maxiter, norm_reset_threshold,
-                   norm_reset_sweeps, n_assess, seed, convtol, maxiter, verbosity, timer_output, finalizer, checkpoint_file,
+                   cross_cycles, filter_tail_tol, max_phase, filter_cap, filter_retries, krylov_tol, krylov_maxiter,
+                   norm_reset_threshold, norm_reset_sweeps, loose_reset_passes, n_assess, seed, convtol, maxiter, verbosity, timer_output, finalizer, checkpoint_file,
                    checkpoint_every)
     end
 end
@@ -489,6 +538,7 @@ mutable struct FiniteImplicitITEInfo
     energy_ranks::Vector{Vector{Int}}       # bond dimensions of the residual energy (empty: shift only)
     filter_ranks::Vector{Vector{Int}}       # bond dimensions of the inverse-norm filter of the residual energy
     filter_tail_tol::Vector{Float64}        # accepted tail tolerance of that filter (NaN: shift only)
+    filter_retries::Vector{Int}             # redraws that filter needed (0: none)
     linear_misses::Vector{Int}              # local solves that missed krylov_tol (all sweeps)
     linear_fallbacks::Vector{Int}           # local solves that needed the GMRES fallback
     linear_residual_max::Vector{Float64}    # largest relative local residual
@@ -496,13 +546,14 @@ mutable struct FiniteImplicitITEInfo
     bond_dimensions::Vector{Vector{Int}}    # bond dimensions of ψ
     pre_reset_rms::Vector{Float64}          # RMS of log Z(u) over the assessment words after the linear solve
     reset::Vector{Bool}                     # the norm reset ran
+    loose_resets::Vector{Int}               # loose reset passes kept (the strict reset filter was inadmissible)
     residual_rms::Vector{Float64}           # RMS of log Z(u) of the new ψ over the assessment words
     residual_max::Vector{Float64}           # maximal |log Z(u)| of the new ψ over the assessment words
     stopped::Union{Nothing, String}         # why the run stopped early: the DomainError of the failed step (nothing: none)
 end
 
-FiniteImplicitITEInfo() = FiniteImplicitITEInfo(Float64[], Float64[], Int[], Vector{Int}[], Vector{Int}[], Float64[], Int[], Int[],
-                                                Float64[], Float64[], Vector{Int}[], Float64[], Bool[], Float64[], Float64[], nothing)
+FiniteImplicitITEInfo() = FiniteImplicitITEInfo(Float64[], Float64[], Int[], Vector{Int}[], Vector{Int}[], Float64[], Int[], Int[], Int[],
+                                                Float64[], Float64[], Vector{Int}[], Float64[], Bool[], Int[], Float64[], Float64[], nothing)
 
 function groundstate(ψ0::FiniteDisorderMPS, Hs::DisorderMPOHam, dτ::Float64, alg::Groundstate_FiniteImplicitITE)
     data = Vector{alg.finalizer.E}()
@@ -527,10 +578,11 @@ function groundstate(ψ0::FiniteDisorderMPS, Hs::DisorderMPOHam, dτ::Float64, a
             @timeit to "implicit_step" implicit_step(ψ, J; dτ = dτ, θ = alg.θ, maxD = cap, sweeps = alg.sweeps,
                                                      energy_rank = energy_rank, filter_max_rank = filter_rank, cross_width = width,
                                                      cross_cycles = alg.cross_cycles, filter_tail_tol = alg.filter_tail_tol,
-                                                     max_phase = alg.max_phase, filter_cap = alg.filter_cap,
+                                                     max_phase = alg.max_phase, filter_cap = alg.filter_cap, filter_retries = alg.filter_retries,
                                                      krylov_tol = alg.krylov_tol, krylov_maxiter = alg.krylov_maxiter, words = words,
                                                      norm_reset_threshold = alg.norm_reset_threshold,
-                                                     norm_reset_sweeps = alg.norm_reset_sweeps, rng = rng(:step), to = to)
+                                                     norm_reset_sweeps = alg.norm_reset_sweeps, loose_reset_passes = alg.loose_reset_passes,
+                                                     rng = rng(:step), to = to)
         catch err
             err isa DomainError || rethrow()
             info.stopped = "step $ix: " * sprint(showerror, err)
@@ -556,6 +608,7 @@ function groundstate(ψ0::FiniteDisorderMPS, Hs::DisorderMPOHam, dτ::Float64, a
         push!(info.energy_ranks, sinfo.energy_ranks)
         push!(info.filter_ranks, isnothing(finfo) ? Int[] : finfo.filter_ranks)
         push!(info.filter_tail_tol, isnothing(finfo) ? NaN : finfo.tail_tol)
+        push!(info.filter_retries, isnothing(finfo) ? 0 : finfo.retries)
         push!(info.linear_misses, sum(s -> s.misses, stats))
         push!(info.linear_fallbacks, sum(s -> s.fallbacks, stats))
         push!(info.linear_residual_max, maximum(s -> s.residual_max, stats))
@@ -563,6 +616,7 @@ function groundstate(ψ0::FiniteDisorderMPS, Hs::DisorderMPOHam, dτ::Float64, a
         push!(info.bond_dimensions, bond_dimensions(ψ))
         push!(info.pre_reset_rms, sinfo.rms_log_norm)
         push!(info.reset, sinfo.reset)
+        push!(info.loose_resets, sinfo.loose_resets)
         push!(info.residual_rms, rms)
         push!(info.residual_max, rmax)
 
