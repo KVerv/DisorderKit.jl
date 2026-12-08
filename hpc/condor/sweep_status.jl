@@ -4,11 +4,12 @@
 # Usage (from the repo root):
 #   julia --project=. hpc/condor/sweep_status.jl --list    all sweeps: [{tag, axes, n_states, n_obs, mtime}]
 #   julia --project=. hpc/condor/sweep_status.jl <tag>     one sweep:
-#     {tag, axes: ["L", "a"], points: [{x, y, state, error, converged, eps, nsteps, maxiter, convtol, resumed_from, seed,
-#      mtime, obs, obs_version, values}], planned: [[x, y], ...]}
+#     {tag, axes: ["L", "a"], points: [{x, y, state, error, converged, stopped, eps, nsteps, maxiter, convtol, resumed_from,
+#      seed, mtime, obs, obs_version, values}], planned: [[x, y], ...]}
 # Files: data/RandomGoldenChain_HybridITE/<tag>/L<L>/a<a>.jld2 (+ a<a>_obs.csv); x = L and y = a are the value strings
 # of the file names (L an integer, a %.4f). `state` is true if the state file exists; `error` is set if it cannot be
-# read. `converged` is the stored flag (final ϵ_conv ≤ CONVTOL of that run). `obs` is true if the observables file
+# read. `converged` is the stored flag (final ϵ_conv ≤ CONVTOL of that run), `stopped` the error of an implicit step that failed
+# (the run then stored its last completed state; null: none). `obs` is true if the observables file
 # exists, `obs_version` the version stamp of the observables script and `values` every numeric column of it (for the
 # dashboard's heatmaps). `planned` are the points of every points file the condor scripts wrote for this sweep
 # (logs/.../<tag>/condor[/obs]/points_*.txt), so submitted points without a state are part of the grid too.
@@ -86,6 +87,7 @@ function sweep_status(tag)
                     p["convtol"] = params.convtol
                     p["resumed_from"] = haskey(params, :resumed_from) ? params.resumed_from : 0
                     p["seed"] = haskey(params, :seed) ? params.seed : nothing
+                    p["stopped"] = haskey(f, "stopped") ? f["stopped"] : nothing
                     p["converged"] = haskey(f, "converged") ? f["converged"] : (!isempty(ϵs) && last(ϵs) <= params.convtol)
                 end
             end

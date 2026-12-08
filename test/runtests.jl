@@ -281,6 +281,8 @@ all_words(ψ) = [collect(w) for w in Iterators.product(eachindex.(ψ.ps)...)]
         F, info = DisorderKit.inverse_norm_filter(ψt; width = 64, max_rank = 8, rng = Xoshiro(1))
         @test maximum(info.filter_ranks) == 8 && info.probe_max <= 0.25 && info.rounding_error > 0
         @test_throws DomainError DisorderKit.inverse_norm_filter(ψt; width = 64, max_rank = 8, probe_tol = 1e-3, rng = Xoshiro(1))
+        err = try DisorderKit.inverse_norm_filter(ψt; width = 64, max_rank = 8, probe_tol = 1e-3, rng = Xoshiro(1)) catch e; e end
+        @test occursin("max residual", err.msg) && occursin("scale gap", err.msg)   # why every candidate was rejected
         # The rounding is the L²(P)-optimal truncation of the weighted cores, its error the relative L²(P) error
         F, = DisorderKit.inverse_norm_filter(ψt; width = 64, max_rank = 64, rng = Xoshiro(1))
         c = DisorderKit.weighted_real_cores(F, ψt.ps)
@@ -468,8 +470,15 @@ all_words(ψ) = [collect(w) for w in Iterators.product(eachindex.(ψ.ps)...)]
         implicit = DisorderKit.Groundstate_FiniteImplicitITE(; maxD = 8, maxiter = 2, convtol = 0.0, checkpoint_file = file)
         ψ, _, info = DisorderKit.groundstate(φ, Hs, 0.5, implicit)
         φ, meta = DisorderKit.load_state(file)
-        @test meta.step == 2 && meta.E == info.Es[end] && all(i -> φ[i] == ψ[i], 1:4)
+        @test meta.step == 2 && meta.E == info.Es[end] && all(i -> φ[i] == ψ[i], 1:4) && isnothing(info.stopped)
         @test !isfile(file * ".tmp")
+        # A failed implicit step (here an inadmissible filter cross) stops the run with the last completed state
+        failing = DisorderKit.Groundstate_FiniteImplicitITE(; maxD = 8, maxiter = 2, convtol = 0.0, max_phase = -1.0, checkpoint_file = file)
+        ψs, data, info = @test_logs (:warn, r"Implicit step 1 failed") DisorderKit.groundstate(ψ, Hs, 0.5, failing)
+        @test ψs === ψ && isempty(info.Es) && isempty(data)
+        @test startswith(info.stopped, "step 1: DomainError") && occursin("inadmissible", info.stopped)
+        φ, meta = DisorderKit.load_state(file)
+        @test meta.step == 0 && all(i -> φ[i] == ψ[i], 1:4)
     end
 
     @testset "normalization filter: direct and partition, powers" begin

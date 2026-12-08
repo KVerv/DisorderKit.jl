@@ -213,6 +213,7 @@ function inverse_norm_filter(ψ::FiniteDisorderMPS; power::Real = -1.0, width::I
 
     ladder = tail_tol == 0 ? [0.0] : unique([tail_tol, 1e-6, 1e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2])
     best = nothing
+    rejected = String[]                                          # why each candidate failed, for the error message
     @timeit to "candidates" for tol in ladder
         candidate = try
             F0, = reconstruct_filter(H, K; max_rank = width, tail_tol = tol, S = S, to = to)
@@ -221,17 +222,28 @@ function inverse_norm_filter(ψ::FiniteDisorderMPS; power::Real = -1.0, width::I
             F = unweighted_filter(c, l2, ψ.ps, S)
             values = [filter_log_value(F, w) for w in words]
             residual = (last.(values) .- target) ./ α
-            ok = all(v -> real(first(v)) > 0, values) && all(isfinite, residual) && abs(l2 - mean_target) <= scale_tol &&
-                 maximum(abs, residual) <= probe_tol
-            ok ? (rms = sqrt(sum(abs2, residual) / length(residual)), F = F, tol = tol, max = maximum(abs, residual),
-                  scale_gap = abs(l2 - mean_target), rounding = rounding) : nothing
+            nonpositive = count(v -> !(real(first(v)) > 0), values)
+            finite = all(isfinite, residual)
+            rmax = finite ? maximum(abs, residual) : Inf
+            gap = abs(l2 - mean_target)
+            ok = nonpositive == 0 && finite && gap <= scale_tol && rmax <= probe_tol
+            ok || push!(rejected, "tol $tol: $nonpositive/$(length(words)) nonpositive, max residual " *
+                                  "$(round(rmax; sigdigits = 3)) (≤ $probe_tol), scale gap $(round(gap; sigdigits = 3)) (≤ $scale_tol)")
+            ok ? (rms = sqrt(sum(abs2, residual) / length(residual)), F = F, tol = tol, max = rmax, scale_gap = gap,
+                  rounding = rounding) : nothing
         catch err
             err isa DomainError || rethrow()
+            push!(rejected, "tol $tol: $(err.msg)")
             nothing
         end
         isnothing(candidate) || (isnothing(best) || candidate.rms < best.rms) && (best = candidate)
     end
-    isnothing(best) && throw(DomainError(tail_tol, "inverse-norm filter inadmissible on the probe words"))
+    if isnothing(best)
+        spread = extrema(target) ./ α
+        throw(DomainError(tail_tol, "inverse-norm filter (power $power) inadmissible on the probe words; " *
+                                    "probe log Z ∈ [$(round(-spread[2]; sigdigits = 3)), $(round(-spread[1]; sigdigits = 3))]" *
+                                    "$(isnothing(cap) ? "" : " (capped at $cap)"); candidates:\n  " * join(rejected, "\n  ")))
+    end
     info = (filter_ranks = bond_dimensions(best.F), tail_tol = best.tol, probe_rms = best.rms, probe_max = best.max,
             scale_gap = best.scale_gap, rounding_error = best.rounding, cross = diag)
     return best.F, info

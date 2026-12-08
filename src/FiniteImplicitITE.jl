@@ -405,7 +405,9 @@ end
 # inverse-norm filter rank round(filter_rank_ratio D_max) (default the energy ratio), cross width
 # round(cross_width_ratio D_max) (default twice the filter ratio); explicit values override the ratios.
 # The implicit step needs a reasonably normalized start (e.g. a short explicit Groundstate_FiniteNormalizedITE run): the
-# inverse-norm filters fail closed (DomainError) when Z(u) varies too much for their rank
+# inverse-norm filters fail closed (DomainError) when Z(u) varies too much for their rank. When a step fails with a
+# DomainError, groundstate warns, stops and returns the state of the last completed step (written to the checkpoint too)
+# with the error message in info.stopped (nothing: no step failed)
 struct Groundstate_FiniteImplicitITE <: AbstractAlgorithm
     maxD::Vector{Pair{Int, Int}}        # stage schedule (number of steps => cap D_max), the last cap is kept afterwards
     θ::Float64                          # 0.5: Crank-Nicolson, 1: backward Euler
@@ -480,7 +482,7 @@ function stage_sizes(alg::Groundstate_FiniteImplicitITE, cap::Int)
 end
 
 # Per step diagnostics of Groundstate_FiniteImplicitITE
-struct FiniteImplicitITEInfo
+mutable struct FiniteImplicitITEInfo
     Es::Vector{Float64}                     # energy density
     ϵsconv::Vector{Float64}                 # |ΔE|/dτ
     caps::Vector{Int}                       # cap of the step
@@ -496,10 +498,11 @@ struct FiniteImplicitITEInfo
     reset::Vector{Bool}                     # the norm reset ran
     residual_rms::Vector{Float64}           # RMS of log Z(u) of the new ψ over the assessment words
     residual_max::Vector{Float64}           # maximal |log Z(u)| of the new ψ over the assessment words
+    stopped::Union{Nothing, String}         # why the run stopped early: the DomainError of the failed step (nothing: none)
 end
 
 FiniteImplicitITEInfo() = FiniteImplicitITEInfo(Float64[], Float64[], Int[], Vector{Int}[], Vector{Int}[], Float64[], Int[], Int[],
-                                                Float64[], Float64[], Vector{Int}[], Float64[], Bool[], Float64[], Float64[])
+                                                Float64[], Float64[], Vector{Int}[], Float64[], Bool[], Float64[], Float64[], nothing)
 
 function groundstate(ψ0::FiniteDisorderMPS, Hs::DisorderMPOHam, dτ::Float64, alg::Groundstate_FiniteImplicitITE)
     data = Vector{alg.finalizer.E}()
@@ -520,13 +523,22 @@ function groundstate(ψ0::FiniteDisorderMPS, Hs::DisorderMPOHam, dτ::Float64, a
         rng(role) = Xoshiro(hash((alg.seed, L, ix, role)))   # independent random streams for every role and step
 
         words = assessment_words(ψ.ps, alg.n_assess; rng = rng(:words))
-        @timeit to "implicit_step" ψ, sinfo = implicit_step(ψ, J; dτ = dτ, θ = alg.θ, maxD = cap, sweeps = alg.sweeps,
-                                                            energy_rank = energy_rank, filter_max_rank = filter_rank, cross_width = width,
-                                                            cross_cycles = alg.cross_cycles, filter_tail_tol = alg.filter_tail_tol,
-                                                            max_phase = alg.max_phase, filter_cap = alg.filter_cap,
-                                                            krylov_tol = alg.krylov_tol, krylov_maxiter = alg.krylov_maxiter, words = words,
-                                                            norm_reset_threshold = alg.norm_reset_threshold,
-                                                            norm_reset_sweeps = alg.norm_reset_sweeps, rng = rng(:step), to = to)
+        step = try
+            @timeit to "implicit_step" implicit_step(ψ, J; dτ = dτ, θ = alg.θ, maxD = cap, sweeps = alg.sweeps,
+                                                     energy_rank = energy_rank, filter_max_rank = filter_rank, cross_width = width,
+                                                     cross_cycles = alg.cross_cycles, filter_tail_tol = alg.filter_tail_tol,
+                                                     max_phase = alg.max_phase, filter_cap = alg.filter_cap,
+                                                     krylov_tol = alg.krylov_tol, krylov_maxiter = alg.krylov_maxiter, words = words,
+                                                     norm_reset_threshold = alg.norm_reset_threshold,
+                                                     norm_reset_sweeps = alg.norm_reset_sweeps, rng = rng(:step), to = to)
+        catch err
+            err isa DomainError || rethrow()
+            info.stopped = "step $ix: " * sprint(showerror, err)
+            @warn "Implicit step $ix failed, stopping with the state of step $(ix - 1)\n$(info.stopped)"
+            write_checkpoint(alg.checkpoint_file, alg.checkpoint_every, ψ, ix - 1, true; E = Eprev, dτ, cap)
+            break
+        end
+        ψ, sinfo = step
         @timeit to "assess_normalization" residuals = normalization_residuals(ψ, words)
         rms, rmax = sqrt(mean(abs2, residuals)), maximum(abs, residuals)
         stats = sinfo.linear

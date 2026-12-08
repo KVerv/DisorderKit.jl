@@ -393,6 +393,8 @@ def merge(remote, local, queue, history, obs_version="", attrs=("BHC_x", "BHC_y"
                 rec["state"], rec["reason"] = "failed", "unreadable state: " + f["error"]
             else:
                 rec["state"] = "done" if f.get("converged") else "unconverged"
+                if f.get("stopped"):   # an implicit step failed: the run stored its last completed state
+                    rec["reason"] = "stopped early at implicit " + " · ".join(l.strip() for l in f["stopped"].splitlines() if l.strip())
                 if key in last["ite"] and last["ite"][key][1].get("JobStatus") == 4:
                     rec["job"] = job_info(last["ite"][key][1])   # the finished job: runtime, peak RAM
         elif key in last["ite"]:

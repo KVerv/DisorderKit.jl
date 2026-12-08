@@ -28,7 +28,8 @@
 #   start and the randomized compressions; a run from scratch with another SEED gives an independent trajectory)
 #
 # Output: <DATA_DIR>/RandomGoldenChain_HybridITE/<TAG>/L<L>/a<a>.jld2 with ψ, info (per-step diagnostics of the
-#   implicit stage), info_warm (of the warm-up), converged, nsteps (implicit steps), params and meta
+#   implicit stage), info_warm (of the warm-up), converged, nsteps (implicit steps), stopped (nothing, or the error of
+#   an implicit step that failed: the run then stops and stores the last completed state, unconverged), params and meta
 
 const MODEL = "RandomGoldenChain_HybridITE"
 
@@ -170,10 +171,14 @@ implicit = DisorderKit.Groundstate_FiniteImplicitITE(; maxD, maxiter = maxiter -
                                                      timer_output = to, seed = seed0 + 1 + n0)
 t_impl = @elapsed ψ, _, info_i = DisorderKit.groundstate(ψw, Hs, Δτ, implicit)
 
+# A failed implicit step stops the run with the last completed state (info.stopped: the error), which is stored as an
+# unconverged result: raising MAXITER continues it (with other random streams), nothing is lost
 info = astuple(info_i)
-stored === nothing || (info = NamedTuple{keys(info)}(Tuple(vcat(stored.info[k], info[k]) for k in keys(info))))
+stored === nothing || (info = NamedTuple{keys(info)}(Tuple(k == :stopped ? info[k] :
+                                                           vcat(stored.info[k], info[k]) for k in keys(info))))
 nsteps = length(info.Es)
-converged = !isempty(info.ϵsconv) && info.ϵsconv[end] <= convtol
+converged = info.stopped === nothing && !isempty(info.ϵsconv) && info.ϵsconv[end] <= convtol
+stopped = info.stopped
 
 gitcmd(args...) = try readchomp(Cmd(`git -C $(pkgdir(DisorderKit)) $args`)) catch; "unknown" end
 meta = (; walltime = t_warm + t_impl, walltime_warm = t_warm, walltime_implicit = t_impl, timer = TimerOutputs.todict(to),
@@ -184,10 +189,11 @@ meta = (; walltime = t_warm + t_impl, walltime_warm = t_warm, walltime_implicit 
 # Write to a temporary file and move it in place, so an interrupted job never leaves a partial result
 mkpath(folder)
 tmp = filename * ".tmp"
-jldsave(tmp; ψ, info, info_warm, converged, nsteps, params, meta)
+jldsave(tmp; ψ, info, info_warm, converged, nsteps, stopped, params, meta)
 mv(tmp, filename; force = true)
 
-println("Done: E/L = $(info.Es[end]), $nsteps implicit steps$(n0 > 0 ? " ($n0 stored + $(nsteps - n0) new)" : ""), ",
+stopped === nothing || println("Stopped early at implicit $stopped")
+println("Done: E/L = $(isempty(info.Es) ? info_warm.Es[end] : info.Es[end]), $nsteps implicit steps$(n0 > 0 ? " ($n0 stored + $(nsteps - n0) new)" : ""), ",
         "converged = $converged, walltime = $(round(t_warm + t_impl; digits = 1)) s")
 println("Saved $filename")
 show(to; allocations = false, compact = true); println()
