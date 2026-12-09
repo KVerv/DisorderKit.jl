@@ -1,0 +1,31 @@
+# Phase 0 GPU benchmark (docs/gpu-plan.md) on tensorval (2× NVIDIA H100 NVL) in the UGent HTCondor pool.
+# From a folder on the access point holding Project.toml, Manifest.toml, src/, hpc/condor/run_julia.sh and bench/gpu/
+# (the same relative paths as in the repo):
+#   condor_submit bench/gpu/tensorval.submit
+# run_julia.sh installs Julia (the root Manifest's version) and instantiates bench/gpu (RUN_PROJECT) on the node, so
+# CUDA.jl picks the runtime that matches the node's driver. The result is the job's .out file.
+UG_NAME = $ENV(USER)
+
+executable          = hpc/condor/run_julia.sh
+transfer_executable = TRUE
+arguments           = "bench/gpu/gpu_benchmark.jl bench/gpu/data/local_golden_L48_D64.jld2"
+environment         = "HOME=/tmp/$(UG_NAME) RUN_PROJECT=bench/gpu JULIA_THREADS=1 OPENBLAS_NUM_THREADS=8"
+
+should_transfer_files   = TRUE
+preserve_relative_paths = TRUE
+when_to_transfer_output = ON_EXIT
+transfer_input_files    = Project.toml, Manifest.toml, src, bench/gpu/Project.toml, bench/gpu/Manifest.toml, bench/gpu/gpu_benchmark.jl, bench/gpu/data/local_golden_L48_D64.jld2
+transfer_output_files   = ""
+
+nice_user      = TRUE
+request_cpus   = 8
+request_gpus   = 1
+request_memory = 32 G
+request_disk   = 30 G
+requirements   = has_julia && (Machine == "tensorval.ugent.be")
+
+output = bench_gpu_$(Cluster).out
+error  = bench_gpu_$(Cluster).err
+log    = bench_gpu_$(Cluster).log
+
+queue
