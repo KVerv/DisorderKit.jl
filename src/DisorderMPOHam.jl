@@ -140,12 +140,12 @@ function jordan_mpo_tensor(A::AbstractTensorMap, R::AbstractTensorMap, L::Abstra
     virtual = BlockTensorKit.boxplus(oneunit(S), V, oneunit(S))
     W = SparseBlockTensorMap{AbstractTensorMap{ComplexF64, S, 2, 2}}(undef, virtual ⊗ BlockTensorKit.boxplus(P),
                                                                      BlockTensorKit.boxplus(P) ⊗ virtual)
-    W[1, 1, 1, 1] = BraidingTensor{ComplexF64, S}(P, oneunit(S))
+    W[1, 1, 1, 1] = BraidingTensor{ComplexF64}(P, oneunit(S))
     W[1, 1, 1, 2] = BlockTensorKit.insertrightunit(L, 0)
     W[1, 1, 1, 3] = MPSKit.add_util_leg(D)
     W[2, 1, 1, 2] = A
     W[2, 1, 1, 3] = BlockTensorKit.insertrightunit(R, 3)
-    W[3, 1, 1, 3] = BraidingTensor{ComplexF64, S}(P, oneunit(S))
+    W[3, 1, 1, 3] = BraidingTensor{ComplexF64}(P, oneunit(S))
     return W
 end
 
