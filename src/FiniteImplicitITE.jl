@@ -362,7 +362,9 @@ end
 # One implicit imaginary time step of ψ (port of implicit_step):
 #   1. H₁ and the residual energy E_res (normalized_shift_and_energy; energy_rank, filter_max_rank, cross_width, cross_cycles,
 #      filter_tail_tol, max_phase, filter_cap, filter_retries as there);
-#   2. the linear solve M₊ x = M₋ y (implicit_linear_step; dτ, θ, maxD, sweeps, krylov_tol, krylov_maxiter);
+#   2. the linear solve M₊ x = M₋ y (implicit_linear_step; dτ, θ, maxD, sweeps, krylov_tol, krylov_maxiter), on the
+#      storage of ψ, or with linear_device (e.g. CuArray, with CUDA.jl loaded) on a copy of ψ adapted to it
+#      (Adapt.adapt(linear_device, ψ)) and the result copied back to the CPU;
 #   3. if words are given and the RMS of log Z(u) over them exceeds norm_reset_threshold, the norm reset of x (norm_reset:
 #      same filter settings, filter_retries redraws, norm_reset_sweeps sweeps, and up to loose_reset_passes loose resets
 #      when the reset filter stays inadmissible, e.g. after a large first step from a poorly normalized warm-up).
@@ -375,7 +377,7 @@ function implicit_step(ψ::FiniteDisorderMPS, J::FiniteJordanMPO; dτ::Real, θ:
                        cross_cycles::Int = 3, filter_tail_tol::Real = 1e-6, max_phase::Real = 0.5, filter_cap = nothing,
                        filter_retries::Int = 3, krylov_tol::Real = 1e-10, krylov_maxiter::Int = 25, words = nothing,
                        norm_reset_threshold = 0.02, norm_reset_sweeps::Int = 2, loose_reset_passes::Int = 4,
-                       rng::AbstractRNG = Random.default_rng(), to::TimerOutput = TimerOutput())
+                       linear_device = nothing, rng::AbstractRNG = Random.default_rng(), to::TimerOutput = TimerOutput())
     length(ψ) >= 2 || throw(ArgumentError("the implicit step needs at least two sites"))
     isnothing(words) || !isempty(words) || throw(ArgumentError("words should be nonempty when given"))
     rng_energy, rng_filter = (Xoshiro(rand(rng, UInt64)) for _ in 1:2)
@@ -386,8 +388,12 @@ function implicit_step(ψ::FiniteDisorderMPS, J::FiniteJordanMPO; dτ::Real, θ:
                                                                             filter_tail_tol = filter_tail_tol, max_phase = max_phase,
                                                                             filter_cap = filter_cap, filter_retries = filter_retries,
                                                                             rng = rng_energy, to = to)
-    @timeit to "linear_step" φ, stats = implicit_linear_step(ψ, J, einfo.shift, E; dτ = dτ, θ = θ, maxD = maxD, sweeps = sweeps,
-                                                              krylov_tol = krylov_tol, krylov_maxiter = krylov_maxiter, to = to)
+    φ, stats = @timeit to "linear_step" begin
+        ψl = isnothing(linear_device) ? ψ : (@timeit to "to_device" Adapt.adapt(linear_device, ψ))
+        φl, sl = implicit_linear_step(ψl, J, einfo.shift, E; dτ = dτ, θ = θ, maxD = maxD, sweeps = sweeps,
+                                      krylov_tol = krylov_tol, krylov_maxiter = krylov_maxiter, to = to)
+        (isnothing(linear_device) ? φl : (@timeit to "to_cpu" to_cpu(φl))), sl
+    end
     check_finite(φ, "implicit linear solution")
     rms = isnothing(words) ? nothing : rms_log_norm(φ, words)
     reset = !isnothing(rms) && !isnothing(norm_reset_threshold) && rms > norm_reset_threshold
@@ -477,6 +483,8 @@ struct Groundstate_FiniteImplicitITE <: AbstractAlgorithm
                                                     # (0.005, below disorder_itebd's 0.02: the Z-weighted energy then stays unbiased)
     norm_reset_sweeps::Int
     loose_reset_passes::Int             # loose resets when the reset filter stays inadmissible (implicit_step)
+    linear_device                       # where the linear solve runs (implicit_step): nothing for the CPU, or an Adapt
+                                        # target such as CuArray (with CUDA.jl loaded); the rest of the step stays on the CPU
     n_assess::Int
     seed::Int
     convtol::Float64
@@ -494,7 +502,7 @@ struct Groundstate_FiniteImplicitITE <: AbstractAlgorithm
                                            cross_cycles::Int = 3, filter_tail_tol::Real = 1e-6, max_phase::Real = 0.5,
                                            filter_cap::Union{Nothing, Real} = nothing, filter_retries::Int = 3, krylov_tol::Real = 1e-10,
                                            krylov_maxiter::Int = 25, norm_reset_threshold::Union{Nothing, Real} = 0.005,
-                                           norm_reset_sweeps::Int = 2, loose_reset_passes::Int = 4,
+                                           norm_reset_sweeps::Int = 2, loose_reset_passes::Int = 4, linear_device = nothing,
                                            n_assess::Int = 128, seed::Int = 20266002, convtol::Real = 1e-8, maxiter::Int = 100,
                                            verbosity::Int = 0, timer_output::TimerOutput = TimerOutput(),
                                            finalizer::Finalizer = Finalizer(Float64, energy_density),
@@ -509,7 +517,7 @@ struct Groundstate_FiniteImplicitITE <: AbstractAlgorithm
         isnothing(energy_rank) || energy_rank >= 0 || throw(ArgumentError("energy_rank should be nonnegative"))
         return new(schedule, θ, sweeps, energy_rank_ratio, energy_rank, filter_rank_ratio, filter_max_rank, cross_width_ratio, cross_width,
                    cross_cycles, filter_tail_tol, max_phase, filter_cap, filter_retries, krylov_tol, krylov_maxiter,
-                   norm_reset_threshold, norm_reset_sweeps, loose_reset_passes, n_assess, seed, convtol, maxiter, verbosity, timer_output, finalizer, checkpoint_file,
+                   norm_reset_threshold, norm_reset_sweeps, loose_reset_passes, linear_device, n_assess, seed, convtol, maxiter, verbosity, timer_output, finalizer, checkpoint_file,
                    checkpoint_every)
     end
 end
@@ -585,7 +593,7 @@ function groundstate(ψ0::FiniteDisorderMPS, Hs::DisorderMPOHam, dτ::Float64, a
                                                      krylov_tol = alg.krylov_tol, krylov_maxiter = alg.krylov_maxiter, words = words,
                                                      norm_reset_threshold = alg.norm_reset_threshold,
                                                      norm_reset_sweeps = alg.norm_reset_sweeps, loose_reset_passes = alg.loose_reset_passes,
-                                                     rng = rng(:step), to = to)
+                                                     linear_device = alg.linear_device, rng = rng(:step), to = to)
         catch err
             err isa DomainError || rethrow()
             info.stopped = "step $ix: " * sprint(showerror, err)

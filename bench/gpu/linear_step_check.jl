@@ -5,14 +5,20 @@
 # disallowed. Compares the solve statistics, the energy density and the per-word norms log Z(u) of both results (the
 # tensors themselves differ by the gauge of the SVDs, LAPACK vs cuSOLVER), and times both, with the time per section of
 # the step (solve, split, environments; on the GPU only indicative, as GPU work is asynchronous and lands in the section
-# that waits for it). On the GPU twice: every SVD on the GPU (gpu_svd_min_dim = 0, the default), and with the split SVDs
-# of bonds below 1024 on the CPU.
+# that waits for it). On the GPU three times: every SVD on the GPU (gpu_svd_min_dim = 0, the default), and with the split
+# SVDs of bonds below 1024 on the CPU, with the job's BLAS threads and with one (idle OpenBLAS threads spin for a while
+# after a call and can slow down the thread that drives the GPU).
 #
-# Usage: julia --project=bench/gpu bench/gpu/linear_step_check.jl [--cpu-only] <state.jld2> [<state.jld2> ...]
+# Every variant runs --reps times (default 3), the variants taking turns; reported are the median and the minimum time.
+# --cap n solves at cap n instead of the stored one.
+#
+# Usage: julia --project=bench/gpu bench/gpu/linear_step_check.jl [--cpu-only] [--reps n] [--cap n] <state.jld2> ...
 using TensorKit, DisorderKit, JLD2, LinearAlgebra, Printf, Random, Statistics, TimerOutputs
 const DK = DisorderKit
 
 cpu_only = "--cpu-only" in ARGS
+option(name, default) = (k = findfirst(==(name), ARGS); isnothing(k) ? default : parse(Int, ARGS[k+1]))
+nrep, cap_arg = option("--reps", 3), option("--cap", 0)
 files = filter(a -> endswith(a, ".jld2"), ARGS)
 if !cpu_only
     using CUDA, cuTENSOR, Adapt
@@ -26,7 +32,7 @@ cpu_only || println("GPU: $(CUDA.name(CUDA.device()))")
 for file in files
     ψ, params = jldopen(f -> (f["ψ"], f["params"]), file, "r")
     Hs = DK.golden_chain(params.Js)
-    L, cap = length(ψ), params.maxD
+    L, cap = length(ψ), cap_arg > 0 ? cap_arg : params.maxD
     J = DK.FiniteJordanMPO(Hs, ψ.sectors)
     alg = DK.Groundstate_FiniteImplicitITE(; maxD = cap, filter_cap = get(params, :filter_cap, nothing))
     energy_rank, filter_rank, width = DK.stage_sizes(alg, cap)
@@ -38,33 +44,48 @@ for file in files
 
     results = []
     svd_default = DK.gpu_svd_min_dim[]
-    variants = Tuple{String, Function, Int}[("CPU", identity, svd_default)]
-    cpu_only || append!(variants, [("GPU, every SVD on the GPU", ψ -> adapt(CuArray, ψ), 0),
-                                   ("GPU, gpu_svd_min_dim = 1024", ψ -> adapt(CuArray, ψ), 1024)])
-    for (name, dev, svd_min) in variants
+    blas = BLAS.get_num_threads()
+    variants = Tuple{String, Function, Int, Int}[("CPU", identity, svd_default, blas)]
+    cpu_only || append!(variants, [("GPU, every SVD on the GPU", ψ -> adapt(CuArray, ψ), 0, blas),
+                                   ("GPU, gpu_svd_min_dim = 1024", ψ -> adapt(CuArray, ψ), 1024, blas),
+                                   ("GPU, gpu_svd_min_dim = 1024, 1 BLAS thread", ψ -> adapt(CuArray, ψ), 1024, 1)])
+    # The variants take turns, nrep rounds (tensorval is shared: load from other jobs then hits every variant alike)
+    states = [dev(ψ) for (_, dev, _, _) in variants]
+    runs = [NamedTuple[] for _ in variants]
+    for round in 0:nrep, (k, (name, dev, svd_min, nblas)) in enumerate(variants)
         DK.gpu_svd_min_dim[] = svd_min
-        ψd = dev(ψ)
-        step(ψd)                                   # compile
+        BLAS.set_num_threads(nblas)
+        if round == 0                              # compile
+            step(states[k])
+            continue
+        end
         to = TimerOutput()
         t0 = time()
-        φ, stats = sync(() -> step(ψd; to))
+        φ, stats = sync(() -> step(states[k]; to))
         t = time() - t0
-        φc = DK.to_cpu(φ)
-        s = stats[end]
+        timers = TimerOutputs.todict(to)["inner_timers"]
+        sec(key) = haskey(timers, key) ? timers[key]["time_ns"] / 1e9 : 0.0
+        push!(runs[k], (; t, solve = sec("solve"), split = sec("split"), environments = sec("environments"), φ, stats))
+    end
+    for (k, (name, _, _, _)) in enumerate(variants)
+        r = runs[k]
+        med(f) = median(f.(r))
+        φc = DK.to_cpu(r[end].φ)
+        s = r[end].stats[end]
         e = DK.energy_density(φc, Hs)
         logZ = DK.normalization_residuals(φc, words)
-        timers = TimerOutputs.todict(to)["inner_timers"]
-        sec(k) = haskey(timers, k) ? timers[k]["time_ns"] / 1e9 : 0.0
-        @printf("  %s: %7.2f s (solve %.2f, split %.2f, environments %.2f)\n", name, t, sec("solve"), sec("split"), sec("environments"))
+        @printf("  %s: median %7.2f s, min %7.2f s over %d runs (median solve %.2f, split %.2f, environments %.2f)\n", name,
+                med(x -> x.t), minimum(x -> x.t, r), length(r), med(x -> x.solve), med(x -> x.split), med(x -> x.environments))
         @printf("        solves %d, fallbacks %d, misses %d, iterations %d, residual max %.1e, keep max %d\n",
                 s.solves, s.fallbacks, s.misses, s.iterations, s.residual_max, s.keep_max)
         @printf("        E/L = %.12f, RMS log Z(u) over %d words = %.3e\n", e, length(words), sqrt(mean(abs2, logZ)))
-        push!(results, (; name, t, e, logZ))
+        push!(results, (; name, t = med(x -> x.t), e, logZ))
     end
     DK.gpu_svd_min_dim[] = svd_default
+    BLAS.set_num_threads(blas)
     c = results[1]
     for g in results[2:end]
-        @printf("  %s vs CPU: speedup %.2fx, |ΔE/L| = %.1e, max |Δ log Z(u)| = %.1e\n",
+        @printf("  %s vs CPU: speedup of the medians %.2fx, |ΔE/L| = %.1e, max |Δ log Z(u)| = %.1e\n",
                 g.name, c.t / g.t, abs(c.e - g.e), maximum(abs, c.logZ .- g.logZ))
     end
 end
