@@ -14,11 +14,36 @@ end
 
 # svd_trunc with the default algorithm (LAPACK divide-and-conquer, gesdd), falling back to the slower but more robust
 # QR iteration (gesvd) when gesdd does not converge (LAPACKException). A matrix with NaN/Inf entries is not retried:
-# that is an upstream problem, reported as such
+# that is an upstream problem, reported as such.
+# A tensor on a GPU: below gpu_svd_min_dim (the smaller matrix dimension) the SVD runs on a CPU copy, where it is
+# faster; above it cuSOLVER's QR iteration (MatrixAlgebraKit's GPU default), retried on a CPU copy if it does not converge
+# (cuSOLVER also throws a LAPACKException). The factors come back on the storage of A
 function robust_svd_trunc(A::AbstractTensorMap; kwargs...)
+    if !(TensorKit.storagetype(A) <: Array)
+        min(dim(codomain(A)), dim(domain(A))) < gpu_svd_min_dim[] && return svd_trunc_on_cpu(A; kwargs...)
+        try
+            return svd_trunc(A; kwargs...)
+        catch e
+            e isa LinearAlgebra.LAPACKException || rethrow()
+            @warn "cuSOLVER SVD did not converge ($(sprint(showerror, e))), retrying on the CPU" maxlog = 10
+            return svd_trunc_on_cpu(A; kwargs...)
+        end
+    end
     return svd_with_fallback(A) do alg
         isnothing(alg) ? svd_trunc(A; kwargs...) : svd_trunc(A; alg, kwargs...)
     end
+end
+
+# Smallest matrix dimension (min of dim(codomain), dim(domain)) of a GPU tensor whose SVD runs on the GPU; smaller ones
+# run on a CPU copy. Default 0: every SVD on the GPU. An isolated SVD of the split block is faster on the CPU below
+# D ≈ 128-256, but in the linear step the copy to the CPU waits for all queued GPU work at every bond, so host and device
+# no longer overlap: on an H100 (golden chain, L = 48, D = 64) the whole step went from 4.7 s to 7.2 s with the split SVDs
+# on the CPU (docs/gpu-plan.md, Phase 2). Tune with DisorderKit.gpu_svd_min_dim[] = n
+const gpu_svd_min_dim = Ref(0)
+
+function svd_trunc_on_cpu(A::AbstractTensorMap; kwargs...)
+    U, S, Vh, ϵ = robust_svd_trunc(to_cpu(A); kwargs...)
+    return on_storage_of(A, U), on_storage_of(A, S), on_storage_of(A, Vh), ϵ
 end
 
 # f(nothing) runs the SVD with the default algorithm, f(alg) with alg; see robust_svd_trunc
@@ -85,6 +110,12 @@ storage(like::AbstractTensorMap, ::Type{T} = scalartype(like)) where {T<:Number}
 function on_storage_of(like::AbstractTensorMap, t::AbstractTensorMap)
     TensorKit.storagetype(t) == storage(like, scalartype(t)) && return t
     return copy!(similar(like, scalartype(t), space(t)), t)
+end
+
+function on_storage_of(like::AbstractTensorMap, d::DiagonalTensorMap)
+    T = scalartype(d)
+    TensorKit.storagetype(d) == storage(like, T) && return d
+    return DiagonalTensorMap(copyto!(storage(like, T)(undef, length(d.data)), d.data), d.domain)
 end
 
 # A copy of x (a tensor or a DisorderKit container) with all data on the CPU, e.g. before writing it to a file
