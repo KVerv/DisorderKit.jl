@@ -36,6 +36,10 @@ struct FiniteDisorderFilter{T<:AbstractBondTensor}
     log_scale::Float64
 end
 
+Adapt.adapt_structure(to, F::FiniteDisorderFilter) = FiniteDisorderFilter([[Adapt.adapt(to, f) for f in o] for o in F.opp], F.log_scale)
+on_storage_of(like::AbstractTensorMap, F::FiniteDisorderFilter) =
+    FiniteDisorderFilter([[on_storage_of(like, f) for f in o] for o in F.opp], F.log_scale)
+
 Base.getindex(F::FiniteDisorderFilter, i::Int) = F.opp[i]
 Base.getindex(F::FiniteDisorderFilter, i::Int, p::Int) = F.opp[i][p]
 Base.length(F::FiniteDisorderFilter) = length(F.opp)

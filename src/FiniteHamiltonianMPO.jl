@@ -28,6 +28,9 @@ struct FiniteJordanMPO{T<:AbstractMPOTensor}
     corner::Vector{Vector{T}}
 end
 
+Adapt.adapt_structure(to, J::FiniteJordanMPO) =
+    FiniteJordanMPO((map(o -> [Adapt.adapt(to, W) for W in o], getfield(J, f)) for f in (:rest, :completion, :corner))...)
+
 Base.length(J::FiniteJordanMPO) = length(J.rest)
 
 # Dense Jordan parts (rest, completion, corner) of one Hamiltonian sector
@@ -95,7 +98,7 @@ mpo_transfer(GL::AbstractTensorMap, A::AbstractTensorMap, O::AbstractTensorMap, 
     @plansor GL′[-1 -2; -3] := GL[1 2; 4] * A[4 5; -3] * O[2 3; 5 -2] * conj(Ab[1 3; -1])
 
 # Left boundary environment of a chain whose first MPS and MPO bonds are one-dimensional
-mpo_boundary(A::AbstractTensorMap, O::AbstractTensorMap) = ones(ComplexF64, space(A, 1) ⊗ space(O, 1)' ← space(A, 1))
+mpo_boundary(A::AbstractTensorMap, O::AbstractTensorMap) = ones(storage(A, ComplexF64), space(A, 1) ⊗ space(O, 1)' ← space(A, 1))
 
 # Scalar of a closed environment (all bonds one-dimensional, trivial sector)
 closed_value(GL::AbstractTensorMap) = only(dense_block(GL))

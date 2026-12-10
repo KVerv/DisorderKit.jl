@@ -63,13 +63,32 @@ dense_block(t::AbstractTensorMap) = block(t, one(sectortype(t)))
 
 # Tensor with the dense data `data` (codomain legs first, every leg fastest-first) between trivial-sector spaces of the
 # space type S, e.g. trivial_tensor(M, S, (m,), (n,)) : trivial_space(S, m) ← trivial_space(S, n). Unlike
-# TensorMap(data, V), this does not need fusion tensors, so it works for every sector type (also anyons)
-function trivial_tensor(data::AbstractArray, S::Type{<:ElementarySpace}, cod::Tuple, dom::Tuple = ())
+# TensorMap(data, V), this does not need fusion tensors, so it works for every sector type (also anyons).
+# With `like`, the tensor gets the storage (CPU or GPU) of that tensor
+function trivial_tensor(data::AbstractArray, S::Type{<:ElementarySpace}, cod::Tuple, dom::Tuple = (); like = nothing)
     V = ProductSpace{S, length(cod)}(map(n -> trivial_space(S, n), cod)) ← ProductSpace{S, length(dom)}(map(n -> trivial_space(S, n), dom))
     t = zeros(promote_type(eltype(data), TensorKit.sectorscalartype(sectortype(S))), V)   # complex for anyons
     dense_block(t) .= reshape(data, prod(cod; init = 1), prod(dom; init = 1))
-    return t
+    return isnothing(like) ? t : on_storage_of(like, t)
 end
+
+#==========================================================================================
+ Storage of the tensor data: CPU (Vector) or GPU (e.g. CuVector, after Adapt.adapt(CuArray, ψ))
+==========================================================================================#
+
+# New tensors take the storage of a reference tensor of the computation (`like`), so the same code runs on the CPU and
+# on a GPU. storage(like, T) is that storage type with scalar type T; TensorKit's zeros, ones, id and isomorphism accept
+# it in place of T, e.g. ones(storage(A, ComplexF64), V) instead of ones(ComplexF64, V)
+storage(like::AbstractTensorMap, ::Type{T} = scalartype(like)) where {T<:Number} = TensorKit.similarstoragetype(like, T)
+
+# t with the storage of `like` (t itself if it has it already), e.g. a small tensor built on the CPU from plain arrays
+function on_storage_of(like::AbstractTensorMap, t::AbstractTensorMap)
+    TensorKit.storagetype(t) == storage(like, scalartype(t)) && return t
+    return copy!(similar(like, scalartype(t), space(t)), t)
+end
+
+# A copy of x (a tensor or a DisorderKit container) with all data on the CPU, e.g. before writing it to a file
+to_cpu(x) = Adapt.adapt(Array, x)
 
 # [f(u) for u in us], with one task per element when Julia has several threads (the q disorder sectors of a site are
 # independent contractions of the same size). The results come back in the order of us, so callers that combine them
@@ -79,8 +98,9 @@ function sector_map(f, us)
     return fetch.([Threads.@spawn f(u) for u in us])
 end
 
-# Basis ket e_u of ℂ^q (trivial sector of the space type S)
-basis_ket(S::Type{<:ElementarySpace}, q::Int, u::Int, T::Type = Float64) = trivial_tensor(T[j == u ? 1 : 0 for j in 1:q], S, (q,))
+# Basis ket e_u of ℂ^q (trivial sector of the space type S), with the storage of `like` if given
+basis_ket(S::Type{<:ElementarySpace}, q::Int, u::Int, T::Type = Float64; like = nothing) =
+    trivial_tensor(T[j == u ? 1 : 0 for j in 1:q], S, (q,); like)
 
 # Basis order of a graded space with multiplicity one sectors: the natural basis state k has sector charges[k], and
 # TensorKit orders the basis by sector (for U₁: 0, 1, -1, 2, -2, …). Returns p with TensorKit basis state j = natural

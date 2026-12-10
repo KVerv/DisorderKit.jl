@@ -36,7 +36,7 @@ weighted_tensors(ψ::FiniteDisorderMPS) = [[sqrt(ψ.ps[i][u]) * A for (u, A) in 
 unweighted_state(x::SectorCores, ψ::FiniteDisorderMPS) =
     FiniteDisorderMPS([[A / sqrt(ψ.ps[i][u]) for (u, A) in enumerate(x[i])] for i in eachindex(x)], ψ.ps, ψ.sectors)
 
-sector_ket(A::AbstractTensorMap, q::Int, u::Int) = basis_ket(spacetype(A), q, u, ComplexF64)
+sector_ket(A::AbstractTensorMap, q::Int, u::Int) = basis_ket(spacetype(A), q, u, ComplexF64; like = A)
 
 # Fused left form C[x a s; b] and right form C[a s x; b] of the sector cores As of one site
 fuse_left(As::AbstractVector) = sum(sector_ket(A, length(As), u) ⊗ A for (u, A) in enumerate(As))
@@ -94,8 +94,8 @@ energy_transfer(GL::AbstractTensorMap, A::AbstractTensorMap, e::AbstractTensorMa
 energy_transfer_right(GR::AbstractTensorMap, A::AbstractTensorMap, e::AbstractTensorMap, B::AbstractTensorMap) =
     @plansor GR′[-1 -2; -3] := A[-1 5; 1] * conj(B[-2 5; 2]) * GR[1 2; 3] * e[-3; 3]
 
-energy_boundary(A::AbstractTensorMap, e::AbstractTensorMap) = ones(ComplexF64, space(e, 1)' ⊗ space(A, 1) ← space(A, 1))
-energy_boundary_right(A::AbstractTensorMap, e::AbstractTensorMap) = ones(ComplexF64, space(A, 3)' ⊗ space(A, 3) ← space(e, 2))
+energy_boundary(A::AbstractTensorMap, e::AbstractTensorMap) = ones(storage(A, ComplexF64), space(e, 1)' ⊗ space(A, 1) ← space(A, 1))
+energy_boundary_right(A::AbstractTensorMap, e::AbstractTensorMap) = ones(storage(A, ComplexF64), space(A, 3)' ⊗ space(A, 3) ← space(e, 2))
 
 # One term of the local operator: an MPO (mpo = true) or scalar energy layer ops[i][u], the ket is x or y (rhs = true),
 # with coefficient coef
@@ -267,8 +267,11 @@ function implicit_linear_step(ψ::FiniteDisorderMPS, J::FiniteJordanMPO, shift::
                               krylov_maxiter::Int = 25, to::TimerOutput = TimerOutput())
     0 <= θ <= 1 || throw(ArgumentError("θ should be in [0, 1]"))
     any(p -> any(<=(0), p), ψ.ps) && throw(ArgumentError("the implicit step requires strictly positive disorder probabilities"))
-    Kp = hamiltonian_mpo(J; coefficient = θ * dτ, identity_share = 1, onsite_shift = shift.epsilon)
-    Km = hamiltonian_mpo(J; coefficient = -(1 - θ) * dτ, identity_share = 1, onsite_shift = shift.epsilon)
+    # K± and E are built on the CPU; the solve runs on the storage of ψ (CPU, or a GPU after Adapt.adapt(CuArray, ψ))
+    like = ψ[1, 1]
+    Kp = on_storage_of(like, hamiltonian_mpo(J; coefficient = θ * dτ, identity_share = 1, onsite_shift = shift.epsilon))
+    Km = on_storage_of(like, hamiltonian_mpo(J; coefficient = -(1 - θ) * dτ, identity_share = 1, onsite_shift = shift.epsilon))
+    E = isnothing(E) ? E : on_storage_of(like, E)
     x, stats = linear_sweeps(weighted_tensors(ψ), Kp, Km, E; θ = θ, dτ = dτ, maxD = maxD, sweeps = sweeps, tol = krylov_tol,
                              maxiter = krylov_maxiter, to = to)
     return unweighted_state(x, ψ), stats

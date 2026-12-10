@@ -9,13 +9,13 @@ using TensorKit, MPSKit, BlockTensorKit, MatrixAlgebraKit
 using LinearAlgebra, StatsBase, Random
 using Crayons, TimerOutputs, ProgressBars
 using BenchmarkFreeFermions
-import KrylovKit, JLD2
+import KrylovKit, JLD2, Adapt
 
 const AbstractMPSTensor = AbstractTensorMap{T, S, 2, 1} where {T, S}
 const AbstractMPOTensor = AbstractTensorMap{T, S, 2, 2} where {T, S}
 const AbstractBondTensor = AbstractTensorMap{T, S, 1, 1} where {T, S}
 
-include("utils.jl")                    # AbstractAlgorithm, Finalizer, robust SVD, space helpers
+include("utils.jl")                    # AbstractAlgorithm, Finalizer, robust SVD, space and storage (CPU/GPU) helpers
 include("DisorderMPOHam.jl")           # disorder Hamiltonians (generic two-site, RTFIM, Heisenberg, Bose-Hubbard, golden chain) and their time evolution MPO
 include("FiniteDisorderMPS.jl")        # the state, environments, energy and exact disorder averages
 include("FiniteDisorderMPO.jl")        # finite time evolution MPO

@@ -14,6 +14,9 @@ struct FiniteDisorderMPS{T<:AbstractMPSTensor}
     end
 end
 
+# The same state with its tensors moved by Adapt, e.g. adapt(CuArray, ψ) to a GPU and to_cpu(ψ) back
+Adapt.adapt_structure(to, ψ::FiniteDisorderMPS) = FiniteDisorderMPS([[Adapt.adapt(to, A) for A in o] for o in ψ.opp], ψ.ps, ψ.sectors)
+
 # Disorder sectors of every site of a chain of length L for the Hamiltonian sectors of Hs with probabilities ps.
 # The coupling of bond (i, i+1) is set by the sector of site i, so the last site has no coupling: the sectors with the same
 # on-site term are merged there into one sector with the summed (marginal) probability. Returns (site ps, site sectors)

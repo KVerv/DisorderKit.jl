@@ -18,14 +18,13 @@ TensorOperations = "6aa20fa7-93e2-5fca-9bc0-fbd0db3c71a2"
 DisorderKit = {path = "../.."}
 
 [compat]
-# TensorKit 0.16.x cannot load its CUDA extension next to TensorOperations ≥ 5.6 (cuTENSOR 2 vs 6), so the GPU
-# benchmark needs the TensorKit 0.17 stack (one level above the root Manifest.toml). Pinned to the versions it was
-# tested with on the CPU; see docs/gpu-plan.md, Phase 0.
+# The tensor stack of the root Manifest.toml (TensorKit 0.17: 0.16.x cannot load its CUDA extension next to
+# TensorOperations ≥ 5.6, cuTENSOR 2 vs 6; see docs/gpu-plan.md), plus CUDA and cuTENSOR.
 BlockTensorKit = "=0.3.24"
 CUDA = "6"
 KrylovKit = "=0.10.4"
-MPSKit = "=0.14.1"
+MPSKit = "=0.14.2"
 MatrixAlgebraKit = "=0.6.15"
-TensorKit = "=0.17.4"
+TensorKit = "=0.17.5"
 TensorOperations = "=5.8.5"
 cuTENSOR = "6"

@@ -3,20 +3,26 @@
 # (the same relative paths as in the repo):
 #   condor_submit bench/gpu/tensorval.submit                                         (gpu_benchmark.jl)
 #   condor_submit -append 'SCRIPT = bench/gpu/solver_spike.jl' bench/gpu/tensorval.submit   (another script)
+#   INPUTS: the script's input files, space-separated, for its arguments (default: the extracted local problem; not
+#   INPUT, which HTCondor reads as the job's stdin file);
+#   INPUT_FILES: the same files comma-separated, for the transfer, e.g.
+#   condor_submit -append 'SCRIPT = …' -append 'INPUTS = a.jld2 b.jld2' -append 'INPUT_FILES = a.jld2, b.jld2' bench/gpu/tensorval.submit
 # run_julia.sh installs Julia (the root Manifest's version) and instantiates bench/gpu (RUN_PROJECT) on the node, so
 # CUDA.jl picks the runtime that matches the node's driver. The result is the job's .out file.
 UG_NAME = $ENV(USER)
 SCRIPT  = bench/gpu/gpu_benchmark.jl
+INPUTS      = bench/gpu/data/local_golden_L48_D64.jld2
+INPUT_FILES = $(INPUTS)
 
 executable          = hpc/condor/run_julia.sh
 transfer_executable = TRUE
-arguments           = "$(SCRIPT) bench/gpu/data/local_golden_L48_D64.jld2"
+arguments           = "$(SCRIPT) $(INPUTS)"
 environment         = "HOME=/tmp/$(UG_NAME) RUN_PROJECT=bench/gpu JULIA_THREADS=1 OPENBLAS_NUM_THREADS=8"
 
 should_transfer_files   = TRUE
 preserve_relative_paths = TRUE
 when_to_transfer_output = ON_EXIT
-transfer_input_files    = Project.toml, Manifest.toml, src, bench/gpu/Project.toml, bench/gpu/Manifest.toml, $(SCRIPT), bench/gpu/data/local_golden_L48_D64.jld2
+transfer_input_files    = Project.toml, Manifest.toml, src, bench/gpu/Project.toml, bench/gpu/Manifest.toml, $(SCRIPT), $(INPUT_FILES)
 transfer_output_files   = ""
 
 nice_user      = TRUE

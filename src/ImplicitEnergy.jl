@@ -22,7 +22,7 @@ mpo_transfer_right(GR::AbstractTensorMap, A::AbstractTensorMap, O::AbstractTenso
 
 # Right boundary environment of a chain whose last MPS and MPO bonds are one-dimensional
 mpo_boundary_right(A::AbstractTensorMap, O::AbstractTensorMap) =
-    ones(ComplexF64, space(A, 3)' ⊗ space(O, 4)' ← space(A, 3)')
+    ones(storage(A, ComplexF64), space(A, 3)' ⊗ space(O, 4)' ← space(A, 3)')
 
 # The local value GL · (A, O, Ā) · GR of one site
 local_value(GL::AbstractTensorMap, A::AbstractTensorMap, O::AbstractTensorMap, GR::AbstractTensorMap) =

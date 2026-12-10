@@ -9,6 +9,7 @@ const checkpoint_format = "DisorderKit.FiniteDisorderMPS/1"
 
 # Write ψ (and the keyword arguments as metadata) to filename
 function save_state(filename::AbstractString, ψ::FiniteDisorderMPS; meta...)
+    ψ = to_cpu(ψ)                                                  # a state on a GPU is stored from a CPU copy
     tensors = [[convert(Dict, A) for A in ψ[i]] for i in 1:length(ψ)]
     tmp = filename * ".tmp"
     JLD2.jldsave(tmp; format = checkpoint_format, tensors, ps = ψ.ps, sectors = ψ.sectors, meta = NamedTuple(meta))

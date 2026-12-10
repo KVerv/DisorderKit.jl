@@ -5,6 +5,10 @@ struct FiniteDisorderMPO{T<:AbstractMPOTensor}
     opp::Vector{Vector{T}}
 end
 
+Adapt.adapt_structure(to, O::FiniteDisorderMPO) = FiniteDisorderMPO([[Adapt.adapt(to, W) for W in o] for o in O.opp])
+# O with the storage (CPU or GPU) of the tensor `like`, e.g. an MPO built from the Hamiltonian for a state on a GPU
+on_storage_of(like::AbstractTensorMap, O::FiniteDisorderMPO) = FiniteDisorderMPO([[on_storage_of(like, W) for W in o] for o in O.opp])
+
 Base.getindex(O::FiniteDisorderMPO, i::Int) = O.opp[i]
 Base.getindex(O::FiniteDisorderMPO, i::Int, p::Int) = O.opp[i][p]
 Base.size(O::FiniteDisorderMPO) = size(O.opp)
