@@ -157,6 +157,35 @@ apply_term(t::LocalTerm, Θ, GL, GR, i::Int, u1::Int, u2::Int) =
 # Σ_t t(Θ) over the terms with their frozen environments
 apply_terms(terms, GLs, GRs, Θ, i, u1, u2) = sum(apply_term(t, Θ, GL, GR, i, u1, u2) for (t, GL, GR) in zip(terms, GLs, GRs))
 
+# The same sum as a function Θ -> Σ_t t(Θ), for the many applications of one local solve. Everything that does not depend
+# on Θ is done once: the energy layers and coefficients go into the environments, XL[k a'; a] = coef Σ_l GL[l a'; a] e₁[l; k] and XR[a a'; k] = Σ_r e₂[k; r] GR[a a'; r] (k the
+# energy bond between the two sites, trivial sector), so an energy term is a three-tensor contraction. The terms are
+# accumulated into the result of the first one (an MPO term; its coefficient, if not 1, scales that result in place:
+# scaling the sparse MPO tensors instead would make them dense). Fewer temporaries per application: on a GPU each one is
+# an allocation and, once dead, a finalizer at the next garbage collection
+function local_operator(terms, GLs, GRs, i::Int, u1::Int, u2::Int)
+    mpos = [(t.coef, GL, t.ops[i][u1], t.ops[i+1][u2], GR) for (t, GL, GR) in zip(terms, GLs, GRs) if t.mpo]
+    energies = map(Iterators.filter(z -> !z[1].mpo, zip(terms, GLs, GRs))) do (t, GL, GR)
+        e1, e2 = t.ops[i][u1], t.ops[i+1][u2]
+        @plansor XL[-1 -2; -3] := t.coef * GL[1 -2; -3] * e1[1; -1]
+        @plansor XR[-1 -2; -3] := e2[-3; 1] * GR[-1 -2; 1]
+        (XL, XR)
+    end
+    isempty(mpos) && throw(ArgumentError("local_operator needs at least one MPO term"))
+    return function (Θ)
+        c, GL, W1, W2, GR = mpos[1]
+        y = apply_mpo2(Θ, GL, W1, W2, GR)
+        isone(c) || LinearAlgebra.rmul!(y, c)
+        for (c, GL, W1, W2, GR) in Iterators.drop(mpos, 1)
+            @plansor y[-1 -2 -3; -4] += c * GL[-1 1; 2] * Θ[2 3 4; 5] * W1[1 -2; 3 6] * W2[6 -3; 4 7] * GR[5 7; -4]
+        end
+        for (XL, XR) in energies
+            @plansor y[-1 -2 -3; -4] += (XL[1 -1; 2] * Θ[2 -2 -3; 5]) * XR[5 -4; 1]   # not XL * XR first (D⁴)
+        end
+        return y
+    end
+end
+
 # Solve f(Θ) = b from the guess Θ0 with CG (f Hermitian); if CG misses the relative tolerance tol (true residual, with a
 # little slack for its recurrence), GMRES restarts from the better of Θ0 and the CG iterate. A miss is reported, not thrown
 function local_solve(f, b, Θ0; tol::Real, maxiter::Int)
@@ -181,7 +210,7 @@ function solve_bond(lhs, rhs, GL, GR, x, y, i::Int; tol::Real, maxiter::Int)
     pairs = vec(collect(Iterators.product(eachindex(x[i]), eachindex(x[i+1]))))
     out = sector_map(pairs) do (u1, u2)
         b = apply_terms(rhs, GL.rhs, GR.rhs, two_site(y[i][u1], y[i+1][u2]), i, u1, u2)
-        f = Θ -> apply_terms(lhs, GL.lhs, GR.lhs, Θ, i, u1, u2)
+        f = local_operator(lhs, GL.lhs, GR.lhs, i, u1, u2)
         isfinite(LinearAlgebra.norm(b)) || throw(DomainError(LinearAlgebra.norm(b), "nonfinite local right-hand side"))
         local_solve(f, b, two_site(x[i][u1], x[i+1][u2]); tol = tol, maxiter = maxiter)
     end
