@@ -126,6 +126,22 @@ end
 # A copy of x (a tensor or a DisorderKit container) with all data on the CPU, e.g. before writing it to a file
 to_cpu(x) = Adapt.adapt(Array, x)
 
+# Allocator for the temporaries of a contraction (@plansor allocator = ...) on the storage of `like`. With the default
+# allocator every permuted copy and intermediate of a contraction is garbage-collected memory (one application of the
+# local operator of the implicit step allocates ~4 MB for a 45 kB Θ), and the garbage collector then takes a third of a
+# run. ManualAllocator (CPU) puts the temporaries in malloc'd memory freed when the contraction ends; CUDAAllocator
+# (GPU, defined once CUDA.jl is loaded) frees them eagerly instead of by finalizers at the next collection. The results
+# are ordinary tensors either way. use_contraction_allocators[] = false falls back to the default allocator everywhere
+const use_contraction_allocators = Ref(true)
+
+contraction_allocator(like::AbstractTensorMap) = contraction_allocator(TensorKit.storagetype(like))
+function contraction_allocator(::Type{A}) where {A<:AbstractArray}
+    use_contraction_allocators[] || return TensorKit.TensorOperations.DefaultAllocator()
+    A <: Array && return TensorKit.TensorOperations.ManualAllocator()
+    Base.typename(A).name === :CuArray && return TensorKit.TensorOperations.CUDAAllocator()
+    return TensorKit.TensorOperations.DefaultAllocator()
+end
+
 # [f(u) for u in us], with one task per element when Julia has several threads (the q disorder sectors of a site are
 # independent contractions of the same size). The results come back in the order of us, so callers that combine them
 # serially get the same result for every thread count

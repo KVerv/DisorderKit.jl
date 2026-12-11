@@ -94,8 +94,8 @@ finite_hamiltonian_mpo(Hs::DisorderMPOHam, sectors::Vector{<:Vector{<:Integer}};
 ==========================================================================================#
 
 # Grow the MPO environment GL[a' h; a] by one site (ket A, operator O, bra Ab)
-mpo_transfer(GL::AbstractTensorMap, A::AbstractTensorMap, O::AbstractTensorMap, Ab::AbstractTensorMap = A) =
-    @plansor GL′[-1 -2; -3] := GL[1 2; 4] * A[4 5; -3] * O[2 3; 5 -2] * conj(Ab[1 3; -1])
+mpo_transfer(GL::AbstractTensorMap, A::AbstractTensorMap, O::AbstractTensorMap, Ab::AbstractTensorMap = A; alloc = contraction_allocator(A)) =
+    @plansor allocator = alloc GL′[-1 -2; -3] := GL[1 2; 4] * A[4 5; -3] * O[2 3; 5 -2] * conj(Ab[1 3; -1])
 
 # Left boundary environment of a chain whose first MPS and MPO bonds are one-dimensional
 mpo_boundary(A::AbstractTensorMap, O::AbstractTensorMap) = ones(storage(A, ComplexF64), space(A, 1) ⊗ space(O, 1)' ← space(A, 1))

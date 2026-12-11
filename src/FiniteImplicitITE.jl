@@ -67,7 +67,7 @@ function right_canonicalize!(x::SectorCores)
 end
 
 # Two-site block Θ_{u₁u₂}[a s₁ s₂; b] of two neighbouring sector cores
-two_site(A::AbstractTensorMap, B::AbstractTensorMap) = @plansor Θ[-1 -2 -3; -4] := A[-1 -2; 1] * B[1 -3; -4]
+two_site(A::AbstractTensorMap, B::AbstractTensorMap; alloc = contraction_allocator(A)) = @plansor allocator = alloc Θ[-1 -2 -3; -4] := A[-1 -2; 1] * B[1 -3; -4]
 
 # Fused block Θ[x₁ a s₁ s₂ x₂; b] of the per-pair blocks Θs[u₁, u₂]
 function fuse_block(Θs::AbstractMatrix)
@@ -89,10 +89,10 @@ end
 ==========================================================================================#
 
 # Left (GL[l a'; a]) and right (GR[a a'; r]) environment of a scalar energy layer e, grown by one site (ket A, bra B)
-energy_transfer(GL::AbstractTensorMap, A::AbstractTensorMap, e::AbstractTensorMap, B::AbstractTensorMap) =
-    @plansor GL′[-1 -2; -3] := GL[1 2; 4] * e[1; -1] * A[4 5; -3] * conj(B[2 5; -2])
-energy_transfer_right(GR::AbstractTensorMap, A::AbstractTensorMap, e::AbstractTensorMap, B::AbstractTensorMap) =
-    @plansor GR′[-1 -2; -3] := A[-1 5; 1] * conj(B[-2 5; 2]) * GR[1 2; 3] * e[-3; 3]
+energy_transfer(GL::AbstractTensorMap, A::AbstractTensorMap, e::AbstractTensorMap, B::AbstractTensorMap; alloc = contraction_allocator(A)) =
+    @plansor allocator = alloc GL′[-1 -2; -3] := GL[1 2; 4] * e[1; -1] * A[4 5; -3] * conj(B[2 5; -2])
+energy_transfer_right(GR::AbstractTensorMap, A::AbstractTensorMap, e::AbstractTensorMap, B::AbstractTensorMap; alloc = contraction_allocator(A)) =
+    @plansor allocator = alloc GR′[-1 -2; -3] := A[-1 5; 1] * conj(B[-2 5; 2]) * GR[1 2; 3] * e[-3; 3]
 
 energy_boundary(A::AbstractTensorMap, e::AbstractTensorMap) = ones(storage(A, ComplexF64), space(e, 1)' ⊗ space(A, 1) ← space(A, 1))
 energy_boundary_right(A::AbstractTensorMap, e::AbstractTensorMap) = ones(storage(A, ComplexF64), space(A, 3)' ⊗ space(A, 3) ← space(e, 2))
@@ -148,8 +148,8 @@ end
 ==========================================================================================#
 
 # Two-site action of an MPO (W₁, W₂) and of a scalar energy layer (e₁, e₂, identity on the spins) on Θ[a s₁ s₂; b]
-apply_mpo2(Θ, GL, W1, W2, GR) = @plansor y[-1 -2 -3; -4] := GL[-1 1; 2] * Θ[2 3 4; 5] * W1[1 -2; 3 6] * W2[6 -3; 4 7] * GR[5 7; -4]
-apply_energy2(Θ, GL, e1, e2, GR) = @plansor y[-1 -2 -3; -4] := GL[1 -1; 2] * e1[1; 3] * e2[3; 4] * Θ[2 -2 -3; 5] * GR[5 -4; 4]
+apply_mpo2(Θ, GL, W1, W2, GR; alloc = contraction_allocator(Θ)) = @plansor allocator = alloc y[-1 -2 -3; -4] := GL[-1 1; 2] * Θ[2 3 4; 5] * W1[1 -2; 3 6] * W2[6 -3; 4 7] * GR[5 7; -4]
+apply_energy2(Θ, GL, e1, e2, GR; alloc = contraction_allocator(Θ)) = @plansor allocator = alloc y[-1 -2 -3; -4] := GL[1 -1; 2] * e1[1; 3] * e2[3; 4] * Θ[2 -2 -3; 5] * GR[5 -4; 4]
 
 apply_term(t::LocalTerm, Θ, GL, GR, i::Int, u1::Int, u2::Int) =
     t.coef * (t.mpo ? apply_mpo2(Θ, GL, t.ops[i][u1], t.ops[i+1][u2], GR) : apply_energy2(Θ, GL, t.ops[i][u1], t.ops[i+1][u2], GR))
@@ -167,20 +167,22 @@ function local_operator(terms, GLs, GRs, i::Int, u1::Int, u2::Int)
     mpos = [(t.coef, GL, t.ops[i][u1], t.ops[i+1][u2], GR) for (t, GL, GR) in zip(terms, GLs, GRs) if t.mpo]
     energies = map(Iterators.filter(z -> !z[1].mpo, zip(terms, GLs, GRs))) do (t, GL, GR)
         e1, e2 = t.ops[i][u1], t.ops[i+1][u2]
-        @plansor XL[-1 -2; -3] := t.coef * GL[1 -2; -3] * e1[1; -1]
-        @plansor XR[-1 -2; -3] := e2[-3; 1] * GR[-1 -2; 1]
+        alloc = contraction_allocator(GL)
+        @plansor allocator = alloc XL[-1 -2; -3] := t.coef * GL[1 -2; -3] * e1[1; -1]
+        @plansor allocator = alloc XR[-1 -2; -3] := e2[-3; 1] * GR[-1 -2; 1]
         (XL, XR)
     end
     isempty(mpos) && throw(ArgumentError("local_operator needs at least one MPO term"))
     return function (Θ)
+        alloc = contraction_allocator(Θ)
         c, GL, W1, W2, GR = mpos[1]
-        y = apply_mpo2(Θ, GL, W1, W2, GR)
+        y = apply_mpo2(Θ, GL, W1, W2, GR; alloc = alloc)
         isone(c) || LinearAlgebra.rmul!(y, c)
         for (c, GL, W1, W2, GR) in Iterators.drop(mpos, 1)
-            @plansor y[-1 -2 -3; -4] += c * GL[-1 1; 2] * Θ[2 3 4; 5] * W1[1 -2; 3 6] * W2[6 -3; 4 7] * GR[5 7; -4]
+            @plansor allocator = alloc y[-1 -2 -3; -4] += c * GL[-1 1; 2] * Θ[2 3 4; 5] * W1[1 -2; 3 6] * W2[6 -3; 4 7] * GR[5 7; -4]
         end
         for (XL, XR) in energies
-            @plansor y[-1 -2 -3; -4] += (XL[1 -1; 2] * Θ[2 -2 -3; 5]) * XR[5 -4; 1]   # not XL * XR first (D⁴)
+            @plansor allocator = alloc y[-1 -2 -3; -4] += (XL[1 -1; 2] * Θ[2 -2 -3; 5]) * XR[5 -4; 1]   # not XL * XR first (D⁴)
         end
         return y
     end
