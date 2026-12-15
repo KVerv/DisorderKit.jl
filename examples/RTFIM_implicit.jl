@@ -19,7 +19,7 @@ hs = exp(δ) * [1.0, exp(-2W)]
 Js = [1.0, exp(-2W)]
 ps = fill(0.25, 4)                               # P(h, J) for the pairs (h, J), h running fastest
 Hs = DisorderKit.random_transverse_field_ising(Js, hs)
-L = 10                                           # 2·4^(L-1) realizations: the free-fermion average below is exact
+L = 16                                           # 2·4^(L-1) realizations: the free-fermion average below is exact
 
 # 1. Explicit warm-up: τ = 5 at cap 8
 Δτ_warm = 0.05
