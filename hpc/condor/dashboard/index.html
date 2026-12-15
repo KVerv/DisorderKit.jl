@@ -170,11 +170,18 @@ pre.log { font-family: var(--mono); font-size: 11.5px; background: var(--field);
 html:not(.models-ready) .m-only { display: none; }   /* until applyModel shows the current model's */
 .jobs .warn { color: var(--warn); font-weight: 600; }
 .jobswrap { overflow-x: auto; }
+[data-model].off, [data-device].off { display: none !important; }
+#cmpList label { display: flex; align-items: center; gap: 8px; padding: 3px 0; font-size: 13px; overflow-wrap: anywhere; }
+#cmpList .ref { color: var(--accent); font-weight: 600; white-space: nowrap; }
+#cmpTable td, #cmpTable th { white-space: nowrap; font-size: 11.5px; padding: 5px 6px; }
+#cmpTable tr.first td { border-top: 2px solid var(--axis); }
+#cmpPlots img { margin-top: 12px; }
 </style>
 </head>
 <body>
 <header>
   <h1><span class="logo"></span>Condor sweeps</h1>
+  <select id="modelSel" title="Model"></select>
   <select id="sweepSel" title="Sweeps on the laptop, on the access point or in the queue"></select>
   <span class="tagline" id="tagNow"></span>
   <span class="spacer"></span>
@@ -206,9 +213,18 @@ html:not(.models-ready) .m-only { display: none; }   /* until applyModel shows t
       <p class="hint" style="margin:0">Reads the live output of every running job (condor_tail): setup phase, ITE iteration and step, and how long it is in it. A warning marker on a running point means it used almost no CPU for more than 30 minutes (stuck).</p>
       <div class="jobswrap" id="jobsBox"></div>
     </section>
-    <section class="card plot">
+    <section class="card plot" data-model="RGC">
       <h2>Entanglement scaling <span class="muted" id="plotTime" style="text-transform:none;letter-spacing:0;font-weight:400"></span></h2>
       <div id="plotBox"></div>
+    </section>
+    <section class="card plot" data-model="RTFIM">
+      <h2>Compare sweeps <span class="spacer"></span><span class="muted" id="cmpTime" style="text-transform:none;letter-spacing:0;font-weight:400"></span>
+        <button class="btn small primary" id="cmpBtn" style="text-transform:none;letter-spacing:0">Make plots</button></h2>
+      <p class="hint" style="margin:0 0 8px">Tick the sweeps to compare, e.g. without symmetry and with Z2. The first one ticked is the reference of the ratios. Uses the laptop's data: gather first.</p>
+      <div id="cmpList"></div>
+      <div class="jobswrap" id="cmpTable"></div>
+      <p class="hint" id="cmpNote"></p>
+      <div id="cmpPlots"></div>
     </section>
   </div>
 
@@ -221,7 +237,7 @@ html:not(.models-ready) .m-only { display: none; }   /* until applyModel shows t
       <div class="action"><span class="name"><span class="step">2</span>Gather data</span>
         <button class="btn primary" data-act="gather">Gather<span class="count" id="gatherCount">0</span></button>
         <span class="desc" id="gatherDesc">Copies finished results to the laptop, then deletes them and their logs on the access point. A file is only deleted after it was copied completely.</span></div>
-      <div class="action"><span class="name"><span class="step">3</span>Entanglement-scaling plot</span>
+      <div class="action" data-model="RGC"><span class="name"><span class="step">3</span>Entanglement-scaling plot</span>
         <button class="btn" data-act="plot">Plot</button>
         <span class="desc">Runs hpc/plot_RandomGoldenChain_HybridITE.jl on the laptop's data: S̄(L/2) against L (one colour per a, with the fit S̄ = (c/6) ln(2L/π) + s₀) and the local slope c(L) = 6 ΔS̄/Δln L between consecutive L, with the clean-chain c = 7/10 for reference. Open markers are unconverged points; LMIN (Observables &amp; plot) drops the smaller L from the fits.</span></div>
       <div class="action"><span class="name">Recompute observables</span>
@@ -251,12 +267,16 @@ html:not(.models-ready) .m-only { display: none; }   /* until applyModel shows t
       <details open><summary>Sweep grid</summary>
         <div class="fields">
           <label class="wide">L (columns) <input type="text" id="LS" value="12 24 48 96" title="System lengths, space separated (integers)"></label>
-          <label class="wide">a (rows) <input type="text" id="AS" value="0.25 0.5 1.0" title="Second coupling of J ∈ {1, a}, space separated"></label>
+          <label class="wide" data-model="RGC">a (rows) <input type="text" id="AS" value="0.25 0.5 1.0" title="Second coupling of J ∈ {1, a}, space separated"></label>
+          <label class="wide" data-model="RTFIM">W (rows) <input type="text" id="WS" value="0.2 0.4 0.8" title="Disorder strength: h, J ∈ {1, e^(-2W)}, space separated; 0 is the clean chain"></label>
           <label class="wide"><span class="muted" id="gridCount"></span></label>
         </div>
-        <p class="hint">One job per point (L, a). Couplings J ∈ {1, a} with probability 1/2 each; a = 1 is the clean golden chain (c = 7/10). a is formatted with 4 decimals in the file names.</p></details>
+        <p class="hint" data-model="RTFIM">One job per point (L, W). Critical RTFIM: h and J ∈ {1, e^(-2W)} with probability 1/2 each, independent; W = 0 is the clean Ising chain (c = 1/2). W is formatted with 4 decimals in the file names.</p>
+        <p class="hint" data-model="RGC">One job per point (L, a). Couplings J ∈ {1, a} with probability 1/2 each; a = 1 is the clean golden chain (c = 7/10). a is formatted with 4 decimals in the file names.</p></details>
       <details open><summary>Model <span class="muted">(sets the run tag)</span></summary>
         <div class="fields">
+          <label data-model="RTFIM" title="none: ordinary tensors; Z2: tensors that conserve the parity ∏ X">Symmetry <select id="SYMMETRY"><option value="none">none</option><option value="Z2">Z2</option></select></label>
+          <label data-model="RTFIM" title="GPU: the linear solve of the implicit steps on one GPU, the rest on the CPU">Run on <select id="DEVICE"><option value="cpu">CPU</option><option value="gpu">GPU</option></select></label>
           <label title="Imaginary time of the explicit warm-up">TAU_WARM <input type="text" id="TAU_WARM" value="5.0"></label>
           <label title="Step of the explicit warm-up">DTAU_WARM <input type="text" id="DTAU_WARM" value="0.05"></label>
           <label title="Bond cap of the explicit warm-up">D_WARM <input type="text" id="D_WARM" value="8"></label>
@@ -264,7 +284,8 @@ html:not(.models-ready) .m-only { display: none; }   /* until applyModel shows t
           <label title="Bond cap of the implicit stage">MAXD <input type="text" id="MAXD" value="16"></label>
           <label title="Soft cap c of |log Z(u)| in the inverse-norm filters of the implicit steps, c·tanh(log Z/c); empty: no cap">FILTER_CAP <input type="text" id="FILTER_CAP" value="1.0" placeholder="none"></label>
         </div>
-        <p class="hint">Hybrid ITE as in examples/GoldenChain.jl: explicit normalized steps of DTAU_WARM up to τ = TAU_WARM at cap D_WARM from a random start, then implicit steps of DTAU at cap MAXD. FILTER_CAP soft-caps log Z(u) in the inverse-norm filters (needed with disorder at larger L, where the uncapped filter fails). Values are used verbatim in the run tag (write 1.0, not 1, to match earlier runs).</p></details>
+        <p class="hint" data-model="RTFIM">Each symmetry and device is its own sweep, so both can be compared. Without symmetry the truncation may break the Z2 symmetry: see the parity in the comparison.</p>
+        <p class="hint">Hybrid ITE as in <span data-model="RGC">examples/GoldenChain.jl</span><span data-model="RTFIM">examples/RTFIM_implicit.jl</span>: explicit normalized steps of DTAU_WARM up to τ = TAU_WARM at cap D_WARM from <span data-model="RGC">a random start</span><span data-model="RTFIM">|+…+⟩</span>, then implicit steps of DTAU at cap MAXD. FILTER_CAP soft-caps log Z(u) in the inverse-norm filters (needed with disorder at larger L, where the uncapped filter fails). Values are used verbatim in the run tag (write 1.0, not 1, to match earlier runs).</p></details>
       <details><summary>Convergence</summary>
         <div class="fields">
           <label title="Maximal number of implicit steps (in total over resumed runs)">MAXITER <input type="text" id="MAXITER" value="30"></label>
@@ -273,7 +294,7 @@ html:not(.models-ready) .m-only { display: none; }   /* until applyModel shows t
         </div></details>
       <details><summary>Observables &amp; plot</summary>
         <div class="fields">
-          <label title="Words for the disorder average of S(l): every word is enumerated if 2^(L-1) ≤ N_SAMPLES">N_SAMPLES <input type="text" id="N_SAMPLES" value="1000"></label>
+          <label title="Words for the disorder average of S(l): every word is enumerated if there are at most N_SAMPLES">N_SAMPLES <input type="text" id="N_SAMPLES" value="1000"></label>
           <label title="Smallest L in the fits of the plot (empty: all)">LMIN <input type="text" id="LMIN" value="" placeholder="all"></label>
         </div></details>
       <details><summary>Resources per job</summary>
@@ -281,10 +302,14 @@ html:not(.models-ready) .m-only { display: none; }   /* until applyModel shows t
           <label>CPUs (sweep) <input type="text" id="PPN" value="8"></label>
           <label>CPUs (obs-only) <input type="text" id="OBS_PPN" value="4"></label>
           <label>Points per obs job <input type="text" id="OBS_CHUNK" value="20" title="Observables-only jobs compute this many points each: the ~10 min Julia setup per job is paid once per chunk"></label>
-          <label>Memory <input type="text" id="MEM" value="6 G"></label>
+          <label data-device="cpu">Memory <input type="text" id="MEM" value="6 G"></label>
+          <label data-device="gpu">Memory (GPU job) <input type="text" id="GPU_MEM" value="32 G"></label>
+          <label data-device="gpu" title="With the Julia setup, at most 4 h. The job stops itself in time and returns its unfinished state">Time limit (h) <input type="text" id="GPU_HOURS" value="4"></label>
+          <label class="wide" data-device="gpu">GPU machines <input type="text" id="GPU_REQUIREMENTS" value='Machine == "tensorval.ugent.be"'></label>
           <label class="wide">Extra requirements <input type="text" id="REQUIREMENTS" placeholder='e.g. cpu_performance > 7'></label>
           <label class="check"><input type="checkbox" id="NICE" checked> nice_user: only use idle machines</label>
-        </div></details>
+        </div>
+        <p class="hint" data-device="gpu">A GPU job that reaches its time limit returns its state and is shown as unconverged; Submit continues it from there. Observables-only jobs run on CPUs. With nice_user a job can be evicted by others, and it then starts again from its last submitted state.</p></details>
     </section>
   </aside>
 </main>
@@ -317,9 +342,18 @@ const MODELS = {
   RGC: { name: "random golden chain", params: ["TAU_WARM", "DTAU_WARM", "D_WARM", "DTAU", "MAXD", "FILTER_CAP"],
     grid: ["LS", "AS"], plot: true, axisLabel: { L: "L", a: "a" },
     observables: [["S_mid", "S̄(L/2)  (middle-bond entanglement entropy)", "S_mid_err"], ["E", "E/L  (energy density)"],
-      ["eps_conv", "ϵ_conv  (convergence error)", null, true], ["nsteps", "implicit steps"]] },
+      ["eps_conv", "ϵ_conv  (convergence error)", null, true], ["nsteps", "implicit steps"]],
+    defaults: { MAXD: "16", LS: "12 24 48 96" } },
+  RTFIM: { name: "critical RTFIM", params: ["SYMMETRY", "DEVICE", "TAU_WARM", "DTAU_WARM", "D_WARM", "DTAU", "MAXD", "FILTER_CAP"],
+    grid: ["LS", "WS"], plot: false, axisLabel: { L: "L", W: "W" },
+    observables: [["S_mid", "S̄(L/2)  (middle-bond entanglement entropy)", "S_mid_err"], ["dS", "S̄ − S̄ exact  (middle bond, same realizations)", "dS_err"],
+      ["E", "E/L  (energy density)"], ["dE", "(E − E exact)/L  (same realizations)", "dE_err", true], ["parity", "parity  (1: Z2 symmetry not broken)"],
+      ["eps_conv", "ϵ_conv  (convergence error)", null, true], ["nsteps", "implicit steps"], ["t_run", "simulation time without compilation (s)", null, true],
+      ["t_step", "time per implicit step (s)", null, true], ["ram_gb", "peak RAM of the simulation (GiB)"], ["gpu_gb", "peak GPU memory (GiB)"],
+      ["Dmax", "largest bond dimension"]],
+    defaults: { MAXD: "32", LS: "8 16 32 64" } },
 };
-const FIELDS = ["LS", "AS", "TAU_WARM", "DTAU_WARM", "D_WARM", "DTAU", "MAXD", "FILTER_CAP", "MAXITER", "CONVTOL", "PPN", "OBS_PPN", "OBS_CHUNK",
+const FIELDS = ["LS", "AS", "WS", "SYMMETRY", "DEVICE", "GPU_MEM", "GPU_HOURS", "GPU_REQUIREMENTS", "TAU_WARM", "DTAU_WARM", "D_WARM", "DTAU", "MAXD", "FILTER_CAP", "MAXITER", "CONVTOL", "PPN", "OBS_PPN", "OBS_CHUNK",
   "MEM", "REQUIREMENTS", "N_SAMPLES", "LMIN"];
 const CHECKS = ["FORCE", "NICE"];
 const store = {
@@ -328,7 +362,8 @@ const store = {
 };
 let status = null, selected = null, sweeps = [], task = null, taskSeen = 0, loading = false;
 let progress = new Map(), progressTime = null;   // live phase/step of running jobs, by "x|y" (from /api/progress)
-const model = "RGC";
+const MODEL_KEYS = Object.keys(MODELS);
+let model = MODEL_KEYS.includes(store.get("model", "RGC")) ? store.get("model", "RGC") : "RGC";
 
 // ---- theme
 function setTheme(t) {
@@ -350,15 +385,18 @@ function setForm(f) {
   for (const k of FIELDS) if (f[k] !== undefined) $(k).value = f[k];
   for (const k of CHECKS) if (f[k] !== undefined) $(k).checked = f[k];
 }
-function axesOf(m, f) { return ["L", "a"]; }
+function axesOf(m, f) { return Object.keys(MODELS[m].axisLabel); }
 const axisLabel = (m, a) => MODELS[m].axisLabel[a] || a;
-// Tag as rgc_tag in server.py (the server checks it)
+// Tags as rgc_tag and rtfim_tag in server.py (the server checks them)
 function tagOf(m, f) {
-  return `L-a_tw${f.TAU_WARM}_dtw${f.DTAU_WARM}_Dw${f.D_WARM}_dt${f.DTAU}_D${f.MAXD}` + (f.FILTER_CAP ? `_fc${f.FILTER_CAP}` : "");
+  return (m === "RTFIM" ? `L-W_${f.SYMMETRY}_${f.DEVICE}_` : "L-a_") +
+    `tw${f.TAU_WARM}_dtw${f.DTAU_WARM}_Dw${f.D_WARM}_dt${f.DTAU}_D${f.MAXD}` + (f.FILTER_CAP ? `_fc${f.FILTER_CAP}` : "");
 }
 function parseTag(m, tag) {
-  const r = tag.match(/^L-a_tw(.+)_dtw(.+)_Dw(\d+)_dt(.+)_D(\d+)(?:_fc(.+))?$/);
-  return r ? { TAU_WARM: r[1], DTAU_WARM: r[2], D_WARM: r[3], DTAU: r[4], MAXD: r[5], FILTER_CAP: r[6] || "" } : null;
+  const head = tag.match(m === "RTFIM" ? /^L-W_(none|Z2)_(cpu|gpu)_/ : /^L-a_/);
+  const r = head && tag.slice(head[0].length).match(/^tw(.+)_dtw(.+)_Dw(\d+)_dt(.+)_D(\d+)(?:_fc(.+))?$/);
+  return r ? { TAU_WARM: r[1], DTAU_WARM: r[2], D_WARM: r[3], DTAU: r[4], MAXD: r[5], FILTER_CAP: r[6] || "",
+               ...(m === "RTFIM" ? { SYMMETRY: head[1], DEVICE: head[2] } : {}) } : null;
 }
 // Grid values as in the file names: L integers, a with 4 decimals (sorted, duplicates dropped)
 function values(s, ints) {
@@ -367,7 +405,7 @@ function values(s, ints) {
 }
 function current() { const f = form(); return { model, tag: tagOf(model, f), f, axes: axesOf(model, f) }; }
 function saveForm() { const c = current(); store.set("model", model); store.set(`form:${model}`, c.f); store.set(`sweep:${model}:${c.tag}`, c.f); }
-function plannedGrid(f) { return { xs: values(f.LS, true), ys: values(f.AS, false) }; }
+function plannedGrid(f) { return { xs: values(f.LS, true), ys: values(f[MODELS[model].grid[1]], false) }; }
 const mine = (c) => status && status.model === c.model && status.tag === c.tag;
 const sweepQuery = (c) => `model=${c.model}&tag=${encodeURIComponent(c.tag)}`;
 
@@ -377,6 +415,10 @@ function applyModel() {
   const obs = MODELS[model].observables, sel = $("colorSel"), want = store.get(`color:${model}`, "state");
   sel.innerHTML = `<option value="state">job state</option>` + obs.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join("");
   sel.value = obs.some(o => o[0] === want) ? want : "state";
+  const gpu = model === "RTFIM" && $("DEVICE").value === "gpu";
+  document.querySelectorAll("[data-model]").forEach(e => e.classList.toggle("off", e.dataset.model !== model));
+  document.querySelectorAll("[data-device]").forEach(e => e.classList.toggle("off", e.dataset.device !== (gpu ? "gpu" : "cpu")));
+  $("modelSel").value = model;
 }
 
 // ---- data
@@ -408,6 +450,7 @@ async function loadInfo() {
 async function loadSweeps() {
   try { sweeps = await api("/api/sweeps"); } catch (e) { sweeps = []; }
   renderSweepSel();
+  loadCompare();
 }
 function renderSweepSel() {
   const c = current(), sel = $("sweepSel"), key = `${c.model}|${c.tag}`;
@@ -479,7 +522,7 @@ function render() {
   const pts = pointsShown();
   const { xs, ys } = plannedGrid(c.f);
   const same = !xs.length || !ys.length;
-  $("gridCount").textContent = same ? "enter at least one L and one a" :
+  $("gridCount").textContent = same ? `enter at least one L and one ${c.axes[1]}` :
     `${xs.length} (${axisLabel(model, c.axes[0])}) × ${ys.length} (${axisLabel(model, c.axes[1])}) = ${xs.length * ys.length} points`;
   const counts = {}; for (const p of pts) counts[p.state] = (counts[p.state] || 0) + 1;
   const obsDone = pts.filter(p => p.obs === "done").length;
@@ -497,6 +540,7 @@ function render() {
   $("stats").innerHTML = `<span>On the laptop <b>${onLaptop}</b></span><span>Waiting on the access point <b>${toGather}</b></span>` +
     `<span>Observables computed <b>${obsDone}</b>${obsTodo ? ` · missing/outdated <b>${obsTodo}</b>` : ""}</span>` +
     (mine(c) && status.stalled ? `<span class="warnText">Running but no CPU use (stuck?) <b>${status.stalled}</b></span>` : "") +
+    (mine(c) && status.out_of_time ? `<span class="warnText">Time limit reached, Submit continues them <b>${status.out_of_time}</b></span>` : "") +
     `<span class="muted">corner dot: observables (amber = outdated) · bottom bar: still on the access point · amber corner: stuck?</span>`;
   $("gatherCount").textContent = toGather;
   $("obsCount").textContent = obsTodo;
@@ -508,7 +552,7 @@ function render() {
     const q = (k) => document.querySelector(`[data-act="${k}"]`);
     q("remove_held").disabled = !counts.held;
     q("recompute_obs").disabled = !obsTodo;
-    q("plot").disabled = !onLaptop;
+    q("plot").disabled = !onLaptop || !MODELS[model].plot;
     q("remove_all").disabled = !((counts.idle || 0) + (counts.running || 0) + (counts.held || 0));
     q("gather").disabled = !toGather;
   }
@@ -632,6 +676,8 @@ function kv(p) {
   if (p.eps !== undefined && p.eps !== null) rows.push(["ϵ_conv", `${fmt(p.eps)} (tol ${fmt(p.convtol, 0)})`]);
   if (p.nsteps !== undefined && p.nsteps !== null) rows.push(["Steps", `${p.nsteps} of max ${p.maxiter ?? "?"}` +
     (p.resumed_from > 0 ? ` (resumed after ${p.resumed_from})` : "")]);
+  for (const [k, l] of [["host", "Simulated on"], ["cpu_model", "CPU model"], ["gpu_model", "GPU"]])
+    if (p.labels && p.labels[k]) rows.push([l, p.labels[k]]);
   if (p.seed !== undefined && p.seed !== null) rows.push(["Seed", String(p.seed)]);
   if (p.job) rows.push(["Job", `${p.job.id}${p.job.host ? " on " + p.job.host.replace(/^slot\d+(_\d+)?@/, "") : ""}${p.job.since && ["idle", "running", "held"].includes(p.state) ? ` · ${since(p.job.since)}` : ""}`]);
   if (p.state === "running" && p.job && p.job.wall) {
@@ -774,17 +820,20 @@ function params(action, extra = {}) {
   const p = { model, tag: c.tag };
   for (const k of M.params) p[k] = f[k];
   const res = { MEM: f.MEM, REQUIREMENTS: f.REQUIREMENTS, NICE: f.NICE ? "TRUE" : "FALSE" };
+  const gpu = model === "RTFIM" && f.DEVICE === "gpu";
+  if (gpu && action !== "recompute_obs")
+    Object.assign(res, { MEM: f.GPU_MEM, GPU_REQUIREMENTS: f.GPU_REQUIREMENTS, TIME_LIMIT: String(Math.round(3600 * parseFloat(f.GPU_HOURS || "4"))) });
   if (action === "submit" || action === "preview")
     Object.assign(p, res, { [M.grid[0]]: xs.join(" "), [M.grid[1]]: ys.join(" "), MAXITER: f.MAXITER, CONVTOL: f.CONVTOL,
       N_SAMPLES: f.N_SAMPLES, PPN: f.PPN, FORCE: f.FORCE ? "1" : "0" });
   if (action === "recompute_point")
     Object.assign(p, res, { MAXITER: f.MAXITER, CONVTOL: f.CONVTOL, N_SAMPLES: f.N_SAMPLES, PPN: f.PPN });
   if (action === "recompute_obs") Object.assign(p, res, { N_SAMPLES: f.N_SAMPLES, PPN: f.OBS_PPN, CHUNK: f.OBS_CHUNK });
-  if (action === "plot") Object.assign(p, { LMIN: f.LMIN });
+  if (action === "plot" || action === "compare") Object.assign(p, { LMIN: f.LMIN });
   return Object.assign(p, extra);
 }
 const TITLES = { submit: "Submit sweep", recompute_point: "Recompute point", preview: "Preview (dry run)", remove_held: "Remove held jobs", recompute_obs: "Recompute observables",
-  plot: "Plot (on the laptop)", gather: "Gather data", remove_all: "Remove all jobs" };
+  plot: "Plot (on the laptop)", compare: "Comparison plots (on the laptop)", gather: "Gather data", remove_all: "Remove all jobs" };
 async function runAction(action, extra = {}) {
   const c = current();
   if (action === "remove_all" && !confirm(`Remove every queued, running and held job of\n${c.tag}?`)) return;
@@ -822,10 +871,91 @@ async function pollTask() {
     }
   } catch (e) { $("taskState").textContent = "lost contact: " + e.message; }
   if (task && !task.done) setTimeout(pollTask, 1000);
-  else { render(); refresh(true); loadSweeps(); }
+  else { render(); refresh(true); await loadSweeps(); if (task.action === "compare") loadCompare(true); }
 }
 
+// ---- comparison of sweeps (the laptop's data)
+let cmpTags = store.get("compare:RTFIM", []), cmpKey = "";
+const shortTag = (t) => { const f = parseTag("RTFIM", t); return f ? `${f.SYMMETRY === "Z2" ? "Z2" : "no symmetry"} · ${f.DEVICE.toUpperCase()} · D ${f.MAXD}` : t; };
+function renderCompare() {
+  if (model !== "RTFIM") return;
+  const have = sweeps.filter(s => s.model === "RTFIM" && s.n_states > 0).sort((a, b) => a.tag < b.tag ? -1 : 1);
+  if (sweeps.length) cmpTags = cmpTags.filter(t => have.some(s => s.tag === t));
+  $("cmpList").innerHTML = have.length ? have.map(s => `<label><input type="checkbox" value="${esc(s.tag)}"${cmpTags.includes(s.tag) ? " checked" : ""}>` +
+    `<span><b>${esc(shortTag(s.tag))}</b> <span class="muted">${esc(s.tag)} · ${s.n_states} points</span></span>` +
+    (cmpTags[0] === s.tag ? '<span class="ref">reference</span>' : "") + `</label>`).join("") : '<div class="placeholder">No RTFIM results on the laptop yet. Submit, then gather.</div>';
+  $("cmpBtn").disabled = !cmpTags.length || (task && !task.done);
+}
+const COMPARE_COLS = [   // label, value of a point, ratio to the reference?
+  ["S̄(L/2)", v => num(v.S_mid) ? `${v.S_mid.toFixed(4)}${v.S_mid_err > 0 ? ` ± ${v.S_mid_err.toFixed(4)}` : ""}` : null],
+  ["S̄ − exact", v => num(v.dS) ? `${v.dS.toExponential(1)}${v.dS_err > 0 ? ` ± ${v.dS_err.toExponential(0)}` : ""}` : null],
+  ["(E − exact)/L", v => num(v.dE) ? v.dE.toExponential(1) : null],
+  ["1 − parity", v => num(v.parity) ? (1 - v.parity).toExponential(0) : null],
+  ["Steps", v => num(v.nsteps) ? String(v.nsteps) : null],
+  ["Run time", v => num(v.t_run) ? secs(v.t_run) : null, "t_run"],
+  ["Compilation", v => num(v.t_compile) ? secs(v.t_compile) : null],
+  ["Per step", v => num(v.t_step) ? secs(v.t_step) : null, "t_step"],
+  ["RAM", v => num(v.ram_gb) ? `${v.ram_gb.toFixed(2)} GiB` : null, "ram_gb"],
+  ["GPU memory", v => num(v.gpu_gb) ? `${v.gpu_gb.toFixed(2)} GiB` : null, "gpu_gb"],
+  ["Bond dim.", v => num(v.Dmax) ? String(v.Dmax) : null]];
+const num = (x) => Number.isFinite(x);
+const secs = (s) => s < 120 ? `${s.toPrecision(3)} s` : s < 7200 ? `${(s / 60).toFixed(1)} min` : `${(s / 3600).toFixed(1)} h`;
+async function loadCompare(force) {
+  renderCompare();
+  if (model !== "RTFIM") return;
+  const key = cmpTags.join(",") + sweeps.map(s => s.n_states + s.mtime).join();
+  if (key === cmpKey && !force) return;
+  cmpKey = key;
+  let r;
+  try { r = await api(`/api/compare?model=RTFIM&tags=${encodeURIComponent(cmpTags.join(","))}`); }
+  catch (e) { cmpKey = ""; $("cmpTable").innerHTML = `<p class="warnText">${esc(e.message)}</p>`; return; }
+  const at = new Map(), keys = new Map();
+  for (const s of r.sweeps) for (const p of s.points) { at.set(`${s.tag}|${p.x}|${p.y}`, p); keys.set(`${p.x}|${p.y}`, [p.x, p.y]); }
+  const order = [...keys.values()].sort((a, b) => a[1] - b[1] || a[0] - b[0]);
+  let open = false, hosts = false;
+  const rows = order.flatMap(([x, y]) => {
+    const ref = at.get(`${cmpTags[0]}|${x}|${y}`);
+    return cmpTags.map(t => [t, at.get(`${t}|${x}|${y}`)]).filter(e => e[1]).map(([t, p], k) => {
+      const v = { nsteps: p.nsteps, ...p.values }, l = p.labels || {}, rl = ref && ref.labels || {};
+      open = open || !p.converged;
+      const other = p !== ref && ref && (l.host !== rl.host);
+      hosts = hosts || other;
+      const cells = COMPARE_COLS.map(([, f, rk]) => {
+        const text = f(v), q = rk && ref && ref !== p && num(v[rk]) && ref.values[rk] > 0 ? ` <span class="muted">×${(v[rk] / ref.values[rk]).toFixed(2)}</span>` : "";
+        return `<td>${text === null ? '<span class="muted">–</span>' : esc(text) + q}</td>`;
+      }).join("");
+      return `<tr class="${k === 0 ? "first" : ""}"><td>${k === 0 ? `<b>W ${tick(y)} · L ${x}</b>` : ""}</td><td>${esc(shortTag(t))}${p.converged ? "" : ' <span class="warn" title="' + esc(p.stopped || "not converged") + '">~</span>'}</td>` +
+        cells + `<td>${esc(l.host || "–")}${other ? ' <span class="warn">*</span>' : ""}</td></tr>`;
+    });
+  });
+  $("cmpTable").innerHTML = rows.length ? `<table class="jobs"><thead><tr><th>Point</th><th>Sweep</th>${COMPARE_COLS.map(c => `<th>${c[0]}</th>`).join("")}<th>Host</th></tr></thead><tbody>${rows.join("")}</tbody></table>` : "";
+  $("cmpNote").textContent = [rows.length ? "Run time is the simulation with its warm-up, summed over resumed jobs, without Julia's compilation (next column) and the job setup; per step is the median implicit step." : "",
+    open ? "~ not converged: its total time and entropy are not final." : "",
+    hosts ? "* another machine than the reference: times are not directly comparable." : ""].filter(Boolean).join(" ");
+  const made = Object.entries(r.plots).filter(e => e[1]);
+  $("cmpTime").textContent = made.length ? `plots made ${new Date(1000 * Math.max(...made.map(e => e[1]))).toLocaleString()}` : "";
+  $("cmpPlots").innerHTML = made.map(([k, t]) => `<img alt="Comparison of the sweeps: ${k}" src="/api/compare_plot?model=RTFIM&kind=${k}&v=${t}">`).join("");
+}
+$("cmpList").addEventListener("change", (e) => {
+  const t = e.target.value;
+  cmpTags = e.target.checked ? [...cmpTags.filter(x => x !== t), t] : cmpTags.filter(x => x !== t);
+  store.set("compare:RTFIM", cmpTags);
+  loadCompare();
+});
+$("cmpBtn").onclick = () => runAction("compare", { tags: cmpTags });
+
 // ---- wiring
+$("modelSel").innerHTML = MODEL_KEYS.map(k => `<option value="${k}">${esc(MODELS[k].name)}</option>`).join("");
+// Switch the model: every model remembers its own form
+function setModel(m) {
+  saveForm();
+  model = m;
+  setForm(Object.assign({}, INITIAL, MODELS[m].defaults, store.get(`form:${m}`, {})));
+  status = null; resetSweepView(); plotKey = "";
+  onParamsChanged();
+  loadCompare();
+}
+$("modelSel").onchange = () => setModel($("modelSel").value);
 function resetSweepView() {
   selected = null; $("pointCard").style.display = "none";
   progress = new Map(); $("jobsBox").innerHTML = ""; $("jobsTime").textContent = "";
@@ -845,9 +975,12 @@ window.addEventListener("resize", () => render());
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(false); });
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => render());
 
-setForm(Object.assign({}, store.get(`form:${model}`, {})));
-{ // ?tag=... opens that sweep (bookmarkable)
-  const tag = new URLSearchParams(location.search).get("tag");
+const INITIAL = form();   // the values in the HTML, before any stored form
+{ // ?model=...&tag=... opens that sweep (bookmarkable; without model: the one the tag belongs to)
+  const q = new URLSearchParams(location.search), tag = q.get("tag");
+  const m = q.get("model") || (tag && MODEL_KEYS.find(k => parseTag(k, tag)));
+  if (MODEL_KEYS.includes(m)) model = m;
+  setForm(Object.assign({}, INITIAL, MODELS[model].defaults, store.get(`form:${model}`, {})));
   if (tag && parseTag(model, tag))
     setForm(Object.assign(form(), store.get(`sweep:${model}:${tag}`, {}), parseTag(model, tag)));
 }

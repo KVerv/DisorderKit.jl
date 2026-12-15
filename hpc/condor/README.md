@@ -1,13 +1,15 @@
-# Random golden chain sweeps on an HTCondor pool
+# Random golden chain and RTFIM sweeps on an HTCondor pool
 
 Sweeps of the random golden chain (`hpc/RandomGoldenChain_HybridITE.jl`, see [../README.md](../README.md)) over the
-length L and the coupling a of J ∈ {1, a}, plus a dashboard on the laptop that drives them.
+length L and the coupling a of J ∈ {1, a}, and of the critical RTFIM over L and the disorder strength W
+([below](#rtfim-symmetry-gpu-jobs-and-comparisons)), plus a dashboard on the laptop that drives them.
 
 | file | what it does |
 |---|---|
 | `dashboard/server.py`, `dashboard/index.html` | the dashboard (below): grid of the sweep, submit, gather, plot |
 | `sweep_RGC.sh` | one job per point (L, a): the hybrid ITE and then the observables of the new state; both files come back |
 | `obs_RGC.sh` | observables-only jobs, to recompute observables (e.g. more sampled words) without rerunning the ITE |
+| `sweep_RTFIM.sh`, `obs_RTFIM.sh` | the same for the RTFIM (`hpc/RTFIM_HybridITE.jl`), on CPUs or on a GPU |
 | `run_julia.sh` | the job executable: installs Julia (juliaup) and the packages (`Pkg.instantiate()`, with a timeout and retries), runs the scripts |
 | `sweep_status.jl` | the state of every point of a sweep as JSON (used by the dashboard) |
 | `condor.local.env.example` | template for the connection settings (the real `condor.local.env` is gitignored) |
@@ -79,6 +81,32 @@ model parameters set the run tag, so changing them switches to another sweep. Sw
 or in the queue are in the selector at the top; `http://localhost:8765/?tag=<run tag>` opens one directly. Closing the
 dashboard does not affect the jobs. `--help` lists the options; `--selftest` checks the server logic offline.
 
+## RTFIM: symmetry, GPU jobs and comparisons
+
+The model selector at the top switches between the golden chain and the critical RTFIM (grid: L and W, h, J ∈ {1, e^(-2W)}).
+*Symmetry* (none or Z2) and *Run on* (CPU or GPU) are part of the tag, so each combination is a sweep of its own. To compare them,
+submit the same grid once per combination.
+
+- **GPU jobs** run on tensorval (*GPU machines*) with the environment `bench/gpu`. Only the linear solve of the implicit steps runs on
+  the GPU, so a gain is expected only at large bond dimension (measurements: `docs/gpu-plan.md`, golden chain).
+- **Time limit** (at most 4 h, with the ~10 min setup): the simulation stops before the limit, leaves 15 min for the observables, and
+  the job returns its unfinished state. The point is then *unconverged* with the reason "time limit reached", and **Submit continues
+  it** from that state, also after a Gather. The random numbers of a step depend only on its number, so a resumed run does the same
+  steps as an uninterrupted one. If a step hangs, the script is killed and the last state it stored (every 5 min) is returned. As a
+  backstop condor holds a job that is still running at the limit (`allowed_execute_duration`).
+- If the observables do not fit in the time left, the point shows them as outdated: press *Recompute observables* (CPU jobs).
+- A job that condor evicts (`nice_user`) starts again from the state it was submitted with. Untick nice_user for long GPU runs.
+- **Compare sweeps**: tick sweeps (the first one is the reference) for a table of entropy, error, parity, run time, time per step, RAM,
+  GPU memory and bond dimension. *Make plots* draws the middle-cut entropy against L, its difference from the exact free-fermion
+  result and the local slope, and the cost against L. Run time is without Julia's compilation, which has its own column. Times on
+  different machines (marked *) are not directly comparable: fix the machine with *Extra requirements* for a timing comparison.
+
+Without the dashboard:
+
+    TAG=L-W_Z2_gpu_tw5.0_dtw0.05_Dw8_dt1.0_D32_fc1.0 SYMMETRY=Z2 DEVICE=gpu LS="16 32" WS="0.4 0.8" DRYRUN=1 bash hpc/condor/sweep_RTFIM.sh
+
+with `TIME_LIMIT` (s, 14400 for GPU jobs, none for CPU jobs), `TIME_RESERVE` (s for the observables, 900) and `GPU_REQUIREMENTS`.
+
 ## How it works
 
 The pool has no shared filesystem. Every job gets `Project.toml`, `Manifest.toml`, `src/` and its Julia scripts, runs in
@@ -129,7 +157,7 @@ Parameters (environment): `TAG`, `LS`, `AS`, `POINTS`, `TAU_WARM`, `DTAU_WARM`, 
 Condor resources: `PPN` (request_cpus; 8 sweep, 4 observables-only), `JULIA_THREADS`, `BLAS_THREADS` (ITE: 1 and
 `PPN`), `OBS_THREADS` (observables in the sweep job: `PPN`), `CHUNK` (points per observables-only job, 20), `MEM`
 ("6 G"), `DISK` ("2 G", per job), `REQUIREMENTS` (extra requirements, e.g. `"cpu_performance > 7"`), `NICE`
-(`nice_user`, TRUE: only idle slots), `UG_NAME` (default `$USER`). There is no walltime on condor.
+(`nice_user`, TRUE: only idle slots), `UG_NAME` (default `$USER`). There is no walltime on condor; `TIME_LIMIT` (RTFIM jobs) is enforced by `run_julia.sh`.
 
 ## Monitoring and troubleshooting
 

@@ -8,7 +8,14 @@
 
 # Product state |+x⟩ on every site and for every disorder sector, with the disorder sectors of site_sectors(Hs, ps, L)
 function plus_state(Hs::DisorderMPOHam, ps::Vector{Float64}, L::Int)
-    W = TensorMap(ComplexF64[1, 1]/sqrt(2), ℂ^1 ⊗ ℂ^2, ℂ^1)
+    P = space(Hs.Ds[1], 1)
+    if sectortype(P) === Trivial
+        W = TensorMap(ComplexF64[1, 1]/sqrt(2), ℂ^1 ⊗ ℂ^2, ℂ^1)
+    elseif P == Z2Space(0 => 1, 1 => 1)                        # X basis: |+⟩ is the even state, all bonds are even
+        W = ones(ComplexF64, oneunit(P) ⊗ P ← oneunit(P))
+    else
+        throw(ArgumentError("plus_state needs spin-1/2 sites without symmetry or with Z₂ symmetry, not $P"))
+    end
     site_ps, sectors = site_sectors(Hs, ps, L)
     return FiniteDisorderMPS([[W for _ in p] for p in site_ps], site_ps, sectors)
 end

@@ -17,6 +17,10 @@
 # then SIGKILL after 60 s more) and retried up to SETUP_ATTEMPTS
 # times (default 3); then the job fails with a clear message. Only Pkg.instantiate() is run, no Pkg.precompile(): the
 # script's `using` precompiles just the packages it needs.
+# TIME_LIMIT (s, optional) limits the whole job, counted from its start (with the setup). The scripts get the time it ends as
+# JOB_DEADLINE (unix time) and are expected to stop by themselves; a script that does not is killed: the last one 60 s before
+# the deadline, the ones before it TIME_RESERVE s (default 900) before the deadline, to leave time for the last. A killed
+# script does not stop the job: the next one works with what it left behind.
 # Progress markers on stdout (read by the dashboard through condor_tail): "== HH:MM:SS setup: <phase>" and
 # "== HH:MM:SS julia <script> <args>" before every script.
 
@@ -29,7 +33,12 @@ if [ "${REMOVE_STATES:-0}" = "1" ] && [ -n "${_CONDOR_SCRATCH_DIR:-}" ] && [ "$(
     trap 'find "./${DATA_DIR:?}" -name "*.jld2" -type f -delete 2> /dev/null || true' EXIT
 fi
 
-echo "Host: $(hostname), started at $(date)"
+if [ -n "${TIME_LIMIT:-}" ]; then
+    export JOB_DEADLINE=$(($(date +%s) + TIME_LIMIT))
+    export TIME_RESERVE="${TIME_RESERVE:-900}"
+fi
+
+echo "Host: $(hostname), started at $(date)${TIME_LIMIT:+, time limit $TIME_LIMIT s}"
 echo "Sandbox: $(pwd)"
 echo "Arguments: $*"
 
@@ -67,12 +76,35 @@ echo "== $(date +%T) setup: waiting for the setup lock"
     echo "Pkg.instantiate() hung $attempts times: giving up" | tee /dev/stderr
     exit 1
 ) 9> "$HOME/.juliaup.lock"
+# run_script <1 if it is the last script> <script and arguments>: run it, killed at its time limit if the job has one
+run_script() {
+    local last="$1" limit rc=0
+    shift
+    local julia=("${JULIA[@]}" --project="${RUN_PROJECT:-.}" --startup-file=no --threads="${JULIA_THREADS:-1}" "$@")
+    if [ -z "${JOB_DEADLINE:-}" ]; then
+        "${julia[@]}"
+        return
+    fi
+    limit=$((JOB_DEADLINE - $(date +%s) - 60))
+    [ "$last" = "1" ] || limit=$((limit + 60 - TIME_RESERVE))
+    [ "$limit" -gt 0 ] || { echo "No time left for: $*" | tee /dev/stderr; return 0; }
+    timeout --kill-after=20 "$limit" "${julia[@]}" || rc=$?
+    if [ "$rc" = "124" ] || [ "$rc" = "137" ]; then
+        echo "Killed at the time limit: $*" | tee /dev/stderr
+        return 0
+    fi
+    return "$rc"
+}
+nscripts=1
+for a in "$@"; do [ "$a" != "::" ] || nscripts=$((nscripts + 1)); done
 cmd=()
+k=0
 for a in "$@" ::; do
     if [ "$a" = "::" ]; then
+        k=$((k + 1))
         if [ "${#cmd[@]}" -gt 0 ]; then
             echo "== $(date +%T) julia ${cmd[*]}"
-            "${JULIA[@]}" --project="${RUN_PROJECT:-.}" --startup-file=no --threads="${JULIA_THREADS:-1}" "${cmd[@]}"
+            run_script "$((k == nscripts))" "${cmd[@]}"
         fi
         cmd=()
     else

@@ -45,17 +45,32 @@ function golden_chain(Js::Vector{<:Real})
 end
 
 # Random transverse-field Ising chain H_w = -Σ h_{w_i} X_i - Σ J_{w_i} Z_i Z_{i+1} (- ϵ Σ Z_i), one sector per pair
-# (h, J) with h running fastest
-function random_transverse_field_ising(Js::Vector{Float64}, hs::Vector{Float64}; ϵ::Real = 0.0)
-    X = TensorMap(ComplexF64[0 1; 1 0], ℂ^2 ← ℂ^2)
-    Z = TensorMap(ComplexF64[1 0; 0 -1], ℂ^2 ← ℂ^2)
-    A = zeros(ComplexF64, ℂ^1 ⊗ ℂ^2 ← ℂ^2 ⊗ ℂ^1)
-    R = TensorMap(ComplexF64[1 0; 0 -1], ℂ^1 ⊗ ℂ^2 ← ℂ^2)
-    L = TensorMap(ComplexF64[1 0; 0 -1], ℂ^2 ← ℂ^2 ⊗ ℂ^1)
-
+# (h, J) with h running fastest.
+# symmetry = Z2Irrep conserves the parity ∏ᵢ Xᵢ: the physical basis is then the X basis, |+⟩ even and |-⟩ odd, and the bond
+# term space V = Z₂(1 => 1) carries the charge of Z (which maps |+⟩ ↔ |-⟩). The longitudinal field ϵ breaks the symmetry
+function random_transverse_field_ising(Js::Vector{Float64}, hs::Vector{Float64}; ϵ::Real = 0.0, symmetry::Type{<:Sector} = Trivial)
     sectors = vec(collect(Iterators.product(hs, Js)))
-    return DisorderMPOHam(fill(A, length(sectors)), [-J * R for (h, J) in sectors], fill(L, length(sectors)),
-                          [-h * X - ϵ * Z for (h, J) in sectors])
+    if symmetry === Trivial
+        P, V = ℂ^2, ℂ^1
+        X = TensorMap(ComplexF64[0 1; 1 0], P ← P)
+        Z = TensorMap(ComplexF64[1 0; 0 -1], P ← P)
+        R = TensorMap(ComplexF64[1 0; 0 -1], V ⊗ P ← P)
+        L = TensorMap(ComplexF64[1 0; 0 -1], P ← P ⊗ V)
+        Ds = [-h * X - ϵ * Z for (h, J) in sectors]
+    elseif symmetry === Z2Irrep
+        iszero(ϵ) || throw(ArgumentError("a longitudinal field ϵ = $ϵ breaks the Z₂ symmetry"))
+        P, V = Z2Space(0 => 1, 1 => 1), Z2Space(1 => 1)
+        X = zeros(ComplexF64, P ← P)
+        block(X, Z2Irrep(0)) .= 1
+        block(X, Z2Irrep(1)) .= -1
+        R = ones(ComplexF64, V ⊗ P ← P)                       # Z = |+⟩⟨-| + |-⟩⟨+|: both symmetry-allowed elements are 1
+        L = ones(ComplexF64, P ← P ⊗ V)
+        Ds = [-h * X for (h, J) in sectors]
+    else
+        throw(ArgumentError("symmetry $symmetry not implemented"))
+    end
+    A = zeros(ComplexF64, V ⊗ P ← P ⊗ V)
+    return DisorderMPOHam(fill(A, length(sectors)), [-J * R for (h, J) in sectors], fill(L, length(sectors)), Ds)
 end
 
 # Random Heisenberg chain H_w = -Σ J_{w_i} (X_i X_{i+1} + Y_i Y_{i+1} + Z_i Z_{i+1}), one sector per J

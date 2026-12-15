@@ -455,6 +455,43 @@ all_words(ψ) = [collect(w) for w in Iterators.product(eachindex.(ψ.ps)...)]
         @test maximum(maximum, info.bond_dimensions) <= 16
     end
 
+    @testset "RTFIM with Z₂ symmetry" begin
+        W, Lz = 0.8, 6
+        Js, hs, ps = [1.0, exp(-2W)], [1.0, exp(-2W)], fill(0.25, 4)
+        H0 = DisorderKit.random_transverse_field_ising(Js, hs)
+        Hz = DisorderKit.random_transverse_field_ising(Js, hs; symmetry = Z2Irrep)
+        @test_throws ArgumentError DisorderKit.random_transverse_field_ising(Js, hs; ϵ = 0.1, symmetry = Z2Irrep)
+        # The two-site terms are the same operators up to the basis change Z ↔ X
+        had = ComplexF64[1 1; 1 -1] / sqrt(2)
+        bond(H, p) = (@tensor h[a, b, c, d] := convert(Array, H.Ls[p])[a, c, v] * convert(Array, H.Rs[p])[v, b, d]; reshape(h, 4, 4))
+        for p in 1:4
+            @test had * convert(Array, H0.Ds[p]) * had ≈ convert(Array, Hz.Ds[p])
+            @test kron(had, had) * bond(H0, p) * kron(had, had) ≈ bond(Hz, p)
+        end
+        X0, Xz = -H0.Ds[1] / hs[1], -Hz.Ds[1] / hs[1]
+        ψ0, ψz = DisorderKit.plus_state(H0, ps, Lz), DisorderKit.plus_state(Hz, ps, Lz)
+        @test DisorderKit.energy(ψ0, H0) ≈ DisorderKit.energy(ψz, Hz)
+        @test DisorderKit.product_expectation_value(ψ0, X0) ≈ 1
+        # An odd number of flipped sites: |0…0⟩ has no definite parity
+        up = TensorMap(ComplexF64[1, 0], ℂ^1 ⊗ ℂ^2, ℂ^1)
+        ψup = DisorderKit.FiniteDisorderMPS([[up for _ in q] for q in ψ0.ps], ψ0.ps, ψ0.sectors)
+        @test abs(DisorderKit.product_expectation_value(ψup, X0)) < 1e-14
+        # Hybrid ITE with and without symmetry against the exact free-fermion solution
+        ff = DisorderKit.sample_RTFIM(Lz, Js, hs; ps, n_samples = 10^5)
+        explicit = DisorderKit.Groundstate_FiniteNormalizedITE(; maxD = 8, maxiter = 30, convtol = 0.0)
+        implicit = DisorderKit.Groundstate_FiniteImplicitITE(; maxD = 16, maxiter = 25, convtol = 0.0)
+        for (H, ψi, X) in ((H0, ψ0, X0), (Hz, ψz, Xz))
+            ψw, = DisorderKit.groundstate(ψi, H, 0.1, explicit)
+            ψ, _, info = DisorderKit.groundstate(ψw, H, 1.0, implicit)
+            @test ff.exact && abs(info.Es[end] - ff.E) < 5e-5
+            S, = DisorderKit.disorder_average(w -> DisorderKit.conditional_entanglement_entropy(ψ, w), ψ; n_samples = 10^4)
+            @test S[Lz÷2] ≈ ff.Ss[Lz÷2] atol = 5e-3
+            # Without symmetry the randomized compressions of the warm-up mix in ~1e-5 of the odd sector, which decays slowly
+            @test DisorderKit.product_expectation_value(ψ, X) ≈ 1 atol = (H === Hz ? 1e-12 : 1e-4)
+            @test maximum(maximum, info.bond_dimensions) <= 16
+        end
+    end
+
     @testset "checkpoints" begin
         dir = mktempdir()
         file = joinpath(dir, "state.jld2")

@@ -207,6 +207,20 @@ function expectation_value(ρ::FiniteDisorderMPS, Os::Vector{<:AbstractBondTenso
 end
 
 
+# Exact disorder average Σ_w P(w) ⟨ψ_w|O₁O₂⋯O_L|ψ_w⟩ / Σ_w P(w) ⟨ψ_w|ψ_w⟩ of the product of O over all sites (O without
+# charge). With O = X for the RTFIM this is the parity ∏ᵢ Xᵢ. For normalized conditional states it equals 1 only if every ψ_w
+# is even, so 1 - parity measures the symmetry breaking of a run without Z₂ tensors
+function product_expectation_value(ρ::FiniteDisorderMPS, O::AbstractBondTensor)
+    v, n = id(ComplexF64, space(ρ[1, 1], 1)), id(ComplexF64, space(ρ[1, 1], 1))
+    for i in 1:length(ρ)
+        v = sum(ρ.ps[i][p] * _left_transfer(v, W, O) for (p, W) in enumerate(ρ[i]))
+        n = transfer_left(ρ, i)(n)
+        m = LinearAlgebra.norm(n)
+        v, n = v / m, n / m
+    end
+    return real(tr(v) / tr(n))
+end
+
 # Compute correlation function of two local operators at site i and site j
 function correlator(ρ::FiniteDisorderMPS, O1::AbstractBondTensor, O2::AbstractBondTensor, i::Int, j::Int)
     O1s = fill(O1, num_hamiltonian_sectors(ρ))

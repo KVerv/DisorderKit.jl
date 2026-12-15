@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dashboard for the random golden chain sweeps on an HTCondor pool.
+"""Dashboard for the random golden chain and RTFIM sweeps on an HTCondor pool.
 
 Runs on the laptop and talks to the condor access point over one persistent ssh connection:
 
@@ -9,10 +9,14 @@ The connection settings (host, port, login, repo folder on the access point) are
 hpc/condor/condor.local.env (gitignored; asked for and written on the first start; template:
 hpc/condor/condor.local.env.example). Command-line flags override them.
 
-Model (MODELS below): RGC, the random golden chain with couplings J ∈ {1, a} (probability 1/2 each), ground states by
-the hybrid ITE (explicit warm-up, then implicit steps; hpc/RandomGoldenChain_HybridITE.jl), swept over the length L and
-a (hpc/condor/sweep_RGC.sh). A sweep is a tag (the fixed settings); its grid has L as x axis and a as y axis. The page
-colours the grid by job state or by an observable.
+Models (MODELS below), ground states by the hybrid ITE (explicit warm-up, then implicit steps), swept over the length L and
+a coupling:
+  RGC    the random golden chain with couplings J ∈ {1, a} (probability 1/2 each): hpc/RandomGoldenChain_HybridITE.jl
+  RTFIM  the critical random transverse-field Ising chain, h, J ∈ {1, e^(-2W)}: hpc/RTFIM_HybridITE.jl, without symmetry or
+         with Z2-symmetric tensors, on CPUs or on a GPU. GPU jobs run at most GPU_TIME_LIMIT seconds; *Submit* continues the
+         unfinished ones from their stored state. *Compare* puts several sweeps side by side (entropy, time, memory).
+A sweep is a tag (the fixed settings); its grid has L as x axis and the coupling as y axis. The page colours the grid by job
+state or by an observable.
 
 Workflow: every condor job runs the ITE and the observables of one point. *Gather*
 copies finished results to this repo's data/ folder and then deletes them (and their logs) on the access point, so
@@ -51,6 +55,7 @@ JOB_ATTRS = ("ClusterId,ProcId,JobStatus,BHC_model,BHC_stage,BHC_tag,BHC_x,BHC_y
              "RemoteWallClockTime,NumJobStarts")
 STALL_AFTER = 30 * 60   # s: a running job that used less than STALL_CPU cores on average after this long is flagged
 STALL_CPU = 0.05
+GPU_TIME_LIMIT = 4 * 3600   # s: longest time limit of a GPU job (with its setup), and the default
 GATHER_MIN_AGE = 2  # minutes: younger result files may still be written by condor
 
 RE_TAG = re.compile(r"^[A-Za-z0-9._+-]+$")
@@ -63,12 +68,33 @@ PARAMS = {
     "MEM": r"^\d+(\.\d+)? ?[KMGT]?B?$", "DISK": r"^\d+(\.\d+)? ?[KMGT]?B?$",
     "REQUIREMENTS": r"^[A-Za-z0-9_ .<>=!&|()\"']*$", "NICE": r"^(TRUE|FALSE)$",
     "N_SAMPLES": r"^\d+$", "LMIN": r"^\d+$",
-    "POINTS": r"^[0-9.\- ,]*$", "SEED": r"^\d+$", "DRYRUN": r"^[01]$", "RESUME": r"^[01]$", "CHUNK": r"^[1-9]\d*$",
+    "POINTS": r"^[0-9.\- ,]*$", "SEED": r"^\d+$", "DRYRUN": r"^[01]$",
+    "SYMMETRY": r"^(none|Z2)$", "DEVICE": r"^(cpu|gpu)$", "TIME_LIMIT": r"^\d+$",
+    "GPU_REQUIREMENTS": r"^[A-Za-z0-9_ .<>=!&|()\"']*$", "RESUME": r"^[01]$", "CHUNK": r"^[1-9]\d*$",
 }
+
+
+def settings_tag(values):
+    """The part of a tag that names the settings of the hybrid ITE, values verbatim, with "_fc<FILTER_CAP>" appended when a
+    filter cap is set."""
+    cap = values.get("FILTER_CAP", "")
+    return (f"tw{values['TAU_WARM']}_dtw{values['DTAU_WARM']}_Dw{values['D_WARM']}_dt{values['DTAU']}"
+            f"_D{values['MAXD']}" + (f"_fc{cap}" if cap else ""))
+
+
+def rgc_tag(values):
+    """Tag of an RGC sweep, e.g. L-a_tw5.0_dtw0.05_Dw8_dt1.0_D16. The page builds the same string (tagOf)."""
+    return "L-a_" + settings_tag(values)
+
+
+def rtfim_tag(values):
+    """Tag of an RTFIM sweep: symmetry and device first, e.g. L-W_Z2_gpu_tw5.0_dtw0.05_Dw8_dt1.0_D32_fc1.0."""
+    return f"L-W_{values['SYMMETRY']}_{values['DEVICE']}_" + settings_tag(values)
+
+
 # The models the dashboard drives. A sweep is (model, tag); its points are (x, y), the values of its two axes as in
-# the file names: data/<dir>/<tag>/<X><x>/<Y><y>.jld2 (and _obs.csv), X and Y the axis names.
-#   RGC  hpc/RandomGoldenChain_HybridITE.jl: x = L (an integer), y = a (%.4f); the tag "L-a_<fixed settings>" is built
-#        here (rgc_tag) and in the page, and passed to the scripts as TAG
+# the file names: data/<dir>/<tag>/<X><x>/<Y><y>.jld2 (and _obs.csv), X and Y the axis names; x = L is an integer, y %.4f.
+# The tag is built here ("tag") and in the page from the fixed settings, and passed to the scripts as TAG
 _RES = ["PPN", "MEM", "REQUIREMENTS", "NICE", "POINTS"]
 MODELS = {
     "RGC": {
@@ -76,6 +102,7 @@ MODELS = {
         "obs_script": "hpc/observables_RandomGoldenChain_HybridITE.jl",
         "plot_script": "hpc/plot_RandomGoldenChain_HybridITE.jl",     # S̄(L/2) and its local slope against L
         "scripts": {"submit": "hpc/condor/sweep_RGC.sh", "recompute_obs": "hpc/condor/obs_RGC.sh"},
+        "tag": rgc_tag,
         "axes": ("L", "a"),
         "attrs": ("BHC_x", "BHC_y"),                    # job attributes with the point values
         "select": ' && BHC_model =?= "RGC"',            # extra ClassAd constraint for its jobs
@@ -87,7 +114,26 @@ MODELS = {
         "extra": {"submit": ["SEED"]},
         "plot_params": ["LMIN"],
     },
+    "RTFIM": {
+        "dir": "RTFIM_HybridITE",
+        "obs_script": "hpc/observables_RTFIM_HybridITE.jl",
+        "plot_script": None,                            # its sweeps are plotted by the compare action
+        "compare_script": "hpc/plot_RTFIM_compare.jl",
+        "scripts": {"submit": "hpc/condor/sweep_RTFIM.sh", "recompute_obs": "hpc/condor/obs_RTFIM.sh"},
+        "tag": rtfim_tag,
+        "axes": ("L", "W"),
+        "attrs": ("BHC_x", "BHC_y"),
+        "select": ' && BHC_model =?= "RTFIM"',
+        "prefix": {"ite": "RTFIM", "obs": "RTFIM_obs"},
+        "grid": ("LS", "WS"),
+        "obs_marker": "L = {x}, W = {y}",
+        "model_params": ["SYMMETRY", "DEVICE", "TAU_WARM", "DTAU_WARM", "D_WARM", "DTAU", "MAXD", "FILTER_CAP"],
+        "optional": ["FILTER_CAP"],
+        "extra": {"submit": ["SEED", "TIME_LIMIT", "GPU_REQUIREMENTS"]},
+        "plot_params": ["LMIN"],
+    },
 }
+COMPARE_PLOTS = ("entropy", "diagnostics")              # the figures of compare_script
 COMMON = {"submit": ["MAXITER", "CONVTOL", "N_SAMPLES", "OBS_THREADS", "DISK", "DRYRUN", "RESUME"] + _RES,
           "recompute_obs": ["N_SAMPLES", "CHUNK"] + _RES, "plot": []}
 
@@ -103,12 +149,9 @@ def script_params(model, action):
     return m["model_params"] + m["extra"].get(action, []) + COMMON[action] + (m["plot_params"] if action == "plot" else [])
 
 
-def rgc_tag(values):
-    """Tag of an RGC sweep: "L-a_" and the fixed settings, values verbatim, e.g. L-a_tw5.0_dtw0.05_Dw8_dt1.0_D16, with
-    "_fc<FILTER_CAP>" appended when a filter cap is set. The page builds the same string (tagOf) to name the sweep."""
-    cap = values.get("FILTER_CAP", "")
-    return (f"L-a_tw{values['TAU_WARM']}_dtw{values['DTAU_WARM']}_Dw{values['D_WARM']}_dt{values['DTAU']}"
-            f"_D{values['MAXD']}" + (f"_fc{cap}" if cap else ""))
+def out_of_time(stopped):
+    """Whether a run stopped at its time limit (or was killed in a step), so that Submit simply continues it."""
+    return bool(stopped) and stopped.startswith(("time limit", "interrupted"))
 
 
 def axes_of(model, tag=None):
@@ -382,7 +425,7 @@ def merge(remote, local, queue, history, obs_version="", attrs=("BHC_x", "BHC_y"
                "convtol": f.get("convtol"), "mtime": f.get("mtime"), "has_state": bool(f.get("state")), "stopped": f.get("stopped"),
                "obs_version": o.get("obs_version"), "where": where,
                "on_remote": bool(r.get("state") or r.get("obs")), "reason": None, "job": None, "obs_job": None,
-               "values": o.get("values") or {}}
+               "values": o.get("values") or {}, "labels": o.get("labels") or {}, "out_of_time": False}
         j = active["ite"].get(key)
         if j is not None:
             rec["state"], rec["job"] = QUEUE_STATE.get(j.get("JobStatus"), "idle"), job_info(j)
@@ -393,7 +436,9 @@ def merge(remote, local, queue, history, obs_version="", attrs=("BHC_x", "BHC_y"
                 rec["state"], rec["reason"] = "failed", "unreadable state: " + f["error"]
             else:
                 rec["state"] = "done" if f.get("converged") else "unconverged"
-                if f.get("stopped"):   # an implicit step failed: the run stored its last completed state
+                if out_of_time(f.get("stopped")):
+                    rec["reason"], rec["out_of_time"] = f["stopped"] + "; Submit continues it", True
+                elif f.get("stopped"):   # an implicit step failed: the run stored its last completed state
                     rec["reason"] = "stopped early at implicit " + " · ".join(l.strip() for l in f["stopped"].splitlines() if l.strip())
                 if key in last["ite"] and last["ite"][key][1].get("JobStatus") == 4:
                     rec["job"] = job_info(last["ite"][key][1])   # the finished job: runtime, peak RAM
@@ -548,7 +593,7 @@ class Dashboard:
             res = {"points": [], "planned": []}
         else:
             p = subprocess.run([*self.local_julia, f"--project={REPO}", "--startup-file=no",
-                                os.path.join(REPO, "hpc", "condor", "sweep_status.jl"), tag],
+                                os.path.join(REPO, "hpc", "condor", "sweep_status.jl"), model, tag],
                                cwd=self.args.gather_dest, capture_output=True, text=True, timeout=600)
             res = parse_json_section(p.stdout, None)
             if res is None:
@@ -565,7 +610,7 @@ class Dashboard:
             if hit and not fresh and time.time() - hit[0] < 10:
                 return hit[1]
         c = shlex.quote(self.condor_constraint(model, tag))
-        cmd = (f"echo @@STATUS; {self.remote.julia} --project=. --startup-file=no hpc/condor/sweep_status.jl {tag} 2>/dev/null; "
+        cmd = (f"echo @@STATUS; {self.remote.julia} --project=. --startup-file=no hpc/condor/sweep_status.jl {model} {tag} 2>/dev/null; "
                f"echo @@QUEUE; command -v condor_q >/dev/null && condor_q \"$USER\" -constraint {c} -json -attributes {JOB_ATTRS} 2>/dev/null; "
                f"echo @@HISTORY; command -v condor_history >/dev/null && condor_history \"$USER\" -constraint {c} -json -attributes {JOB_ATTRS} -limit 3000 2>/dev/null; "
                f"echo @@END")
@@ -591,6 +636,7 @@ class Dashboard:
                                 and p["obs"] not in ("idle", "running", "held")),
                "on_laptop": sum(1 for p in points if "laptop" in p["where"]),
                "stalled": sum(1 for p in points if p["state"] == "running" and (p["job"] or {}).get("stalled")),
+               "out_of_time": sum(1 for p in points if p["out_of_time"] and p["state"] == "unconverged"),
                "plot_mtime": os.path.getmtime(f) if os.path.isfile(f) else None}
         with self.lock:
             self.cache[key] = (time.time(), res)
@@ -607,7 +653,7 @@ class Dashboard:
         s = sections(out)
         found = {}
         for x in parse_json_section(s.get("LIST", ""), []):
-            found[("RGC", x["tag"])] = {**x, "model": "RGC", "n_states": 0, "on_remote": x["n_states"]}
+            found[(x["model"], x["tag"])] = {**x, "n_states": 0, "on_remote": x["n_states"]}
         # the laptop's sweeps (the archive)
         for name, m in MODELS.items():
             X, Y = axes_of(name)
@@ -691,6 +737,23 @@ class Dashboard:
     def plot_file(self, model, tag):
         """The PNG of the plot script of a sweep."""
         return os.path.join(self.args.gather_dest, "plots", f"{MODELS[model]['dir']}_{tag}.png")
+
+    def compare_file(self, model, kind):
+        """A PNG of the compare script."""
+        if kind not in COMPARE_PLOTS or not model_of(model).get("compare_script"):
+            raise ValueError("no such plot")
+        return os.path.join(self.args.gather_dest, "plots", f"{MODELS[model]['dir']}_compare_{kind}.png")
+
+    def compare(self, model, tags):
+        """The points of several sweeps of a model on the laptop, with their observables and cost, and the figures."""
+        for tag in tags:
+            self.check_sweep(model, tag)
+        keys = ("x", "y", "converged", "stopped", "eps", "nsteps", "error", "values", "labels")
+        files = {k: self.compare_file(model, k) for k in COMPARE_PLOTS}
+        return {"model": model,
+                "sweeps": [{"tag": tag, "points": [{k: p.get(k) for k in keys} for p in self.local_scan(model, tag)["points"]]}
+                           for tag in tags],
+                "plots": {k: os.path.getmtime(f) if os.path.isfile(f) else None for k, f in files.items()}}
 
     # ---- actions (one at a time, output streamed to the page)
 
@@ -779,13 +842,22 @@ class Dashboard:
         for k in MODELS[model]["model_params"]:
             if k not in values and k not in MODELS[model].get("optional", []):
                 raise ValueError(f"{k} is not set")
-        want = rgc_tag(values)
+        want = MODELS[model]["tag"](values)
         if want != tag:
             raise ValueError(f"the parameters give the tag {want}, not the selected sweep {tag}")
+        for k in MODELS[model].get("optional", []):
+            values.setdefault(k, "")                  # passed as set but empty: unset would give the script's default
+        if values.get("DEVICE") == "gpu" and action == "submit":
+            limit = int(values.get("TIME_LIMIT", GPU_TIME_LIMIT))
+            if not 1800 <= limit <= GPU_TIME_LIMIT:
+                raise ValueError(f"the time limit of a GPU job must be between 0.5 and {GPU_TIME_LIMIT / 3600:g} h")
+            values["TIME_LIMIT"] = str(limit)
         values["TAG"] = tag
         return values
 
     def _action(self, task, action, params, emit):
+        if action == "compare":
+            return self._compare(params, emit)
         model, tag = params.get("model", "RGC"), params.get("tag", "")
         if not (model in MODELS and RE_TAG.match(tag)):
             raise ValueError("no sweep selected")
@@ -884,7 +956,7 @@ class Dashboard:
             return self.remote.stream(cmd, emit)
         if action == "gather":
             return self._gather(model, tag, emit)
-        if action == "plot":
+        if action == "plot" and m["plot_script"]:
             values = self._values(model, tag, params, "plot")
             env = {**os.environ, **values, "DATA_DIR": "data"}
             cmd = [*self.local_julia, f"--project={os.path.join(REPO, 'examples')}", "--startup-file=no",
@@ -892,6 +964,21 @@ class Dashboard:
             emit(f"$ julia {m['plot_script']} {tag}  (on the laptop, data in {self.args.gather_dest}/data)")
             return stream(cmd, emit, cwd=self.args.gather_dest, env=env)
         raise ValueError(f"unknown action {action}")
+
+    def _compare(self, params, emit):
+        """Run the compare script of a model on the laptop's data of the sweeps params["tags"] (the first: the reference)."""
+        model, tags = params.get("model", ""), params.get("tags") or []
+        script = model_of(model).get("compare_script")
+        if not script:
+            raise ValueError("this model has no comparison")
+        if not tags:
+            raise ValueError("tick at least one sweep")
+        for tag in tags:
+            self.check_sweep(model, tag)
+        env = {**os.environ, **self._check(params, ["LMIN"]), "DATA_DIR": "data"}
+        emit(f"$ julia {script} {' '.join(tags)}  (on the laptop, data in {self.args.gather_dest}/data)")
+        return stream([*self.local_julia, f"--project={os.path.join(REPO, 'examples')}", "--startup-file=no",
+                       os.path.join(REPO, script), *tags], emit, cwd=self.args.gather_dest, env=env)
 
     def _rsync(self, rel, src, dst, emit, remove_source=False):
         with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
@@ -1010,6 +1097,14 @@ def make_handler(dash):
                     model = q.get("model", "RGC")
                     dash.check_sweep(model, q["tag"])
                     path = dash.plot_file(model, q["tag"])
+                    if not os.path.isfile(path):
+                        return self._send(404, {"error": "no plot yet"})
+                    with open(path, "rb") as f:
+                        return self._send(200, f.read(), "image/png")
+                if u.path == "/api/compare":
+                    return self._send(200, dash.compare(q.get("model", ""), [t for t in q.get("tags", "").split(",") if t]))
+                if u.path == "/api/compare_plot":
+                    path = dash.compare_file(q.get("model", ""), q.get("kind", ""))
                     if not os.path.isfile(path):
                         return self._send(404, {"error": "no plot yet"})
                     with open(path, "rb") as f:
@@ -1169,7 +1264,7 @@ def selftest():
     assert v["TAG"] == tag and v["MAXITER"] == "60" and "LS" not in v
     v = d._values("RGC", ctag, {**fixed, "FILTER_CAP": "1.0"}, "submit")
     assert v["TAG"] == ctag and v["FILTER_CAP"] == "1.0"
-    assert "FILTER_CAP" not in d._values("RGC", tag, {**fixed, "FILTER_CAP": ""}, "submit")
+    assert d._values("RGC", tag, {**fixed, "FILTER_CAP": ""}, "submit")["FILTER_CAP"] == ""   # no cap, not the default
     for bad in ({**fixed, "MAXD": "32"}, {**fixed, "FILTER_CAP": "1.0"}, {**fixed, "FILTER_CAP": "1;rm"}, {k: x for k, x in fixed.items() if k != "DTAU"}, {**fixed, "MAXITER": "3;rm"}):
         try:
             d._values("RGC", tag, bad, "submit")
@@ -1178,7 +1273,35 @@ def selftest():
             pass
     v = d._values("RGC", tag, {**fixed, "LMIN": "24", "MAXITER": "60"}, "plot")
     assert v["LMIN"] == "24" and "MAXITER" not in v
+    # ---- RTFIM: tags with symmetry and device, the GPU time limit, runs that reached it
+    rt = {**fixed, "MAXD": "32", "FILTER_CAP": "1.0", "SYMMETRY": "Z2", "DEVICE": "gpu"}
+    rtag = rtfim_tag(rt)
+    assert rtag == "L-W_Z2_gpu_tw5.0_dtw0.05_Dw8_dt1.0_D32_fc1.0", rtag
+    assert point_file("RTFIM", rtag, "16", "0.8000") == f"data/RTFIM_HybridITE/{rtag}/L16/W0.8000.jld2"
+    assert Dashboard._grid("RTFIM", {"LS": "8", "WS": "0.4 0.8", "AS": "1"}) == [("8", "0.4000"), ("8", "0.8000")]
+    v = d._values("RTFIM", rtag, rt, "submit")
+    assert v["TIME_LIMIT"] == "14400" and v["SYMMETRY"] == "Z2" and v["DEVICE"] == "gpu"
+    assert d._values("RTFIM", rtag, {**rt, "TIME_LIMIT": "3600"}, "submit")["TIME_LIMIT"] == "3600"
+    assert "TIME_LIMIT" not in d._values("RTFIM", rtfim_tag({**rt, "DEVICE": "cpu"}), {**rt, "DEVICE": "cpu"}, "submit")
+    assert "TIME_LIMIT" not in d._values("RTFIM", rtag, rt, "recompute_obs")
+    for bad in ({**rt, "TIME_LIMIT": "14401"}, {**rt, "TIME_LIMIT": "60"}, {**rt, "SYMMETRY": "none"}, {**rt, "DEVICE": "tpu"}):
+        try:
+            d._values("RTFIM", rtag, bad, "submit")
+            raise AssertionError(f"accepted {bad}")
+        except ValueError:
+            pass
+    cut = {"points": [{"x": "16", "y": "0.8000", "state": True, "converged": False, "eps": 1e-3, "maxiter": 30, "convtol": 1e-7,
+                       "nsteps": 12, "stopped": "time limit reached after 12 implicit steps", "obs": True, "obs_version": "",
+                       "labels": {"host": "n1"}, "error": None},
+                      {"x": "32", "y": "0.8000", "state": True, "converged": False, "eps": None, "maxiter": 30, "convtol": 1e-7,
+                       "nsteps": 0, "stopped": "interrupted after 0 implicit steps", "obs": False, "error": None}]}
+    for p in merge({"points": []}, cut, [], [], "v1"):
+        assert p["state"] == "unconverged" and p["out_of_time"] and "Submit continues it" in p["reason"], p
+        assert needs_run(p, 30, 1e-7) == "resume"
+    assert merge({"points": []}, cut, [], [], "v1")[0]["obs"] == "outdated"     # cost only: the averages are still missing
+    assert not out_of_time("step 4: DomainError") and not out_of_time(None)
     d.args = argparse.Namespace(gather_dest="/x")
+    assert d.compare_file("RTFIM", "entropy") == "/x/plots/RTFIM_HybridITE_compare_entropy.png"
     assert d.plot_file("RGC", tag) == f"/x/plots/RandomGoldenChain_HybridITE_{tag}.png"
     print("selftest ok")
 
