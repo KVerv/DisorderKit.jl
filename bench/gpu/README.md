@@ -10,6 +10,7 @@ Measures whether a GPU speeds up the hot path of the implicit ITE before any of 
 | `linear_step_check.jl` | `implicit_linear_step` on a stored state, CPU against GPU (and SVD placements), repeated in turns: times per section and agreement of energy and log Z(u). `--reps n`, `--cap n`. |
 | `split_profile.jl` | The split of the linear step (fuse, SVD, split) piece by piece on CPU and GPU, the cuSOLVER SVD algorithms, and a CUDA profile. |
 | `groundstate_check.jl` | Full implicit ITE steps (`groundstate`), CPU against `linear_device = CuArray`: times per section, GC time, and the per-step diagnostics of both. `--steps n`, `--cap n`. |
+| `gc_profile.jl` | Where the dead GPU arrays of a linear step come from: per piece (environments, operator applications, one local solve, a bond solve, a split, the whole step), with the contraction allocators off and on, the GPU arrays allocated and freed, and the arrays and time of a full collection after it. `--cap n`. |
 | `tensorval.submit` | HTCondor job for tensorval (2× H100 NVL) in the UGent condor pool, through `hpc/condor/run_julia.sh` with `RUN_PROJECT=bench/gpu`. |
 | `job_ugent.sh` | PBS job for joltik (V100) or accelgor (A100) on the HPC-UGent Tier-2 clusters. |
 | `Project.toml`, `Manifest.toml` | The GPU environment: DisorderKit from `../..`, CUDA, cuTENSOR, Adapt, on the TensorKit 0.17 stack. |
